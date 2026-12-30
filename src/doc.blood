@@ -1,0 +1,675 @@
+namespace vectorcraft_blood
+
+/// 8-bit sRGB + straight alpha color.
+@derive(Copy, std.Eq, std.Json)
+pub struct Rgba {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+pub fn Rgba.new(r: u8, g: u8, b: u8, a: u8) -> Rgba {
+    Rgba { r, g, b, a }
+}
+
+pub fn Rgba.rgb(r: u8, g: u8, b: u8) -> Rgba {
+    Rgba { r, g, b, a: 255 }
+}
+
+pub fn Rgba.transparent() -> Rgba {
+    Rgba { r: 0, g: 0, b: 0, a: 0 }
+}
+
+pub fn Rgba.white() -> Rgba {
+    Rgba { r: 255, g: 255, b: 255, a: 255 }
+}
+
+pub fn Rgba.black() -> Rgba {
+    Rgba { r: 0, g: 0, b: 0, a: 255 }
+}
+
+pub fn Rgba.alpha_f64(c: Rgba) -> f64 {
+    c.a.to_f64() / 255.0
+}
+
+pub fn Rgba.lerp(a: Rgba, b: Rgba, t: f64) -> Rgba {
+    let k = std.f64.clamp(t, 0.0, 1.0)
+    let r = std.f64.round(a.r.to_f64() + (b.r.to_f64() - a.r.to_f64()) * k).to_u8()
+    let g = std.f64.round(a.g.to_f64() + (b.g.to_f64() - a.g.to_f64()) * k).to_u8()
+    let bl = std.f64.round(a.b.to_f64() + (b.b.to_f64() - a.b.to_f64()) * k).to_u8()
+    let al = std.f64.round(a.a.to_f64() + (b.a.to_f64() - a.a.to_f64()) * k).to_u8()
+    Rgba { r, g, b: bl, a: al }
+}
+
+priv fn hex_nibble(v: u8) -> str {
+    match v & 0x0F {
+        0 => "0",
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        4 => "4",
+        5 => "5",
+        6 => "6",
+        7 => "7",
+        8 => "8",
+        9 => "9",
+        10 => "a",
+        11 => "b",
+        12 => "c",
+        13 => "d",
+        14 => "e",
+        _ => "f",
+    }
+}
+
+priv fn byte_to_hex(v: u8) -> str {
+    "${hex_nibble(v >> 4)}${hex_nibble(v)}"
+}
+
+pub fn Rgba.to_hex_rgb(c: Rgba) -> str {
+    "#${byte_to_hex(c.r)}${byte_to_hex(c.g)}${byte_to_hex(c.b)}"
+}
+
+priv fn parse_hex_digit(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 {
+        return .Some(b - 48)
+    }
+    if b >= 65 && b <= 70 {
+        return .Some(b - 55)
+    }
+    if b >= 97 && b <= 102 {
+        return .Some(b - 87)
+    }
+    .None
+}
+
+/// Parse `#rgb`, `#rrggbb`, `#rrggbbaa`, or basic CSS color names.
+pub fn Rgba.parse_color(s: str) -> Option<Rgba> {
+    if s == "none" || s == "transparent" {
+        return .Some(Rgba.transparent())
+    }
+    if s == "white" { return .Some(Rgba.white()) }
+    if s == "black" { return .Some(Rgba.black()) }
+    if s == "red" { return .Some(Rgba.rgb(255, 0, 0)) }
+    if s == "green" { return .Some(Rgba.rgb(0, 128, 0)) }
+    if s == "blue" { return .Some(Rgba.rgb(0, 0, 255)) }
+    if s == "yellow" { return .Some(Rgba.rgb(255, 255, 0)) }
+    if s == "cyan" { return .Some(Rgba.rgb(0, 255, 255)) }
+    if s == "magenta" { return .Some(Rgba.rgb(255, 0, 255)) }
+    if s.len() < 4 || s.byte(0) != 35 {
+        return .None
+    }
+    if s.len() == 4 {
+        let r = parse_hex_digit(s.byte(1)) ?? { return .None }
+        let g = parse_hex_digit(s.byte(2)) ?? { return .None }
+        let b = parse_hex_digit(s.byte(3)) ?? { return .None }
+        return .Some(Rgba.rgb(r * 17, g * 17, b * 17))
+    }
+    if s.len() == 7 || s.len() == 9 {
+        let r1 = parse_hex_digit(s.byte(1)) ?? { return .None }
+        let r2 = parse_hex_digit(s.byte(2)) ?? { return .None }
+        let g1 = parse_hex_digit(s.byte(3)) ?? { return .None }
+        let g2 = parse_hex_digit(s.byte(4)) ?? { return .None }
+        let b1 = parse_hex_digit(s.byte(5)) ?? { return .None }
+        let b2 = parse_hex_digit(s.byte(6)) ?? { return .None }
+        let a: u8 = if s.len() == 9 {
+            let a1 = parse_hex_digit(s.byte(7)) ?? { return .None }
+            let a2 = parse_hex_digit(s.byte(8)) ?? { return .None }
+            a1 * 16 + a2
+        } else {
+            255
+        }
+        return .Some(Rgba.new(r1 * 16 + r2, g1 * 16 + g2, b1 * 16 + b2, a))
+    }
+    .None
+}
+
+@derive(Copy, std.Eq, std.Json)
+pub struct GradientStop {
+    pub offset: f64,
+    pub color: Rgba,
+}
+
+pub fn GradientStop.new(offset: f64, color: Rgba) -> GradientStop {
+    GradientStop { offset: std.f64.clamp(offset, 0.0, 1.0), color }
+}
+
+@derive(std.Eq, std.Json)
+pub struct LinearGradient {
+    pub x1: f64,
+    pub y1: f64,
+    pub x2: f64,
+    pub y2: f64,
+    pub stops: Vec<GradientStop>,
+}
+
+pub fn LinearGradient.clone_grad(g: LinearGradient) -> LinearGradient {
+    let out = Vec.with_capacity<GradientStop>(g.stops.len())
+    let i: u64 = 0
+    while i < g.stops.len() {
+        out.push(g.stops[i])
+        i += 1
+    }
+    LinearGradient { x1: g.x1, y1: g.y1, x2: g.x2, y2: g.y2, stops: move out }
+}
+
+@derive(std.Eq, std.Json)
+pub struct RadialGradient {
+    pub cx: f64,
+    pub cy: f64,
+    pub r: f64,
+    pub stops: Vec<GradientStop>,
+}
+
+pub fn RadialGradient.clone_grad(g: RadialGradient) -> RadialGradient {
+    let out = Vec.with_capacity<GradientStop>(g.stops.len())
+    let i: u64 = 0
+    while i < g.stops.len() {
+        out.push(g.stops[i])
+        i += 1
+    }
+    RadialGradient { cx: g.cx, cy: g.cy, r: g.r, stops: move out }
+}
+
+@derive(std.Eq, std.Json)
+pub enum Paint {
+    None,
+    Solid(Rgba),
+    LinearGradient(LinearGradient),
+    RadialGradient(RadialGradient),
+}
+
+pub fn Paint.clone_paint(p: Paint) -> Paint {
+    match p {
+        .None => .None,
+        .Solid(c) => .Solid(c),
+        .LinearGradient(g) => .LinearGradient(g.clone_grad()),
+        .RadialGradient(g) => .RadialGradient(g.clone_grad()),
+    }
+}
+
+pub fn Paint.is_none(p: Paint) -> bool {
+    match p {
+        .None => true,
+        _ => false,
+    }
+}
+
+@derive(Copy, std.Eq, std.Json)
+pub enum LineCap {
+    Butt,
+    Round,
+    Square,
+}
+
+pub fn LineCap.as_svg(c: LineCap) -> str {
+    match c {
+        .Butt => "butt",
+        .Round => "round",
+        .Square => "square",
+    }
+}
+
+@derive(Copy, std.Eq, std.Json)
+pub enum LineJoin {
+    Miter,
+    Round,
+    Bevel,
+}
+
+pub fn LineJoin.as_svg(j: LineJoin) -> str {
+    match j {
+        .Miter => "miter",
+        .Round => "round",
+        .Bevel => "bevel",
+    }
+}
+
+@derive(Copy, std.Eq, std.Json)
+pub enum FillRule {
+    NonZero,
+    EvenOdd,
+}
+
+pub fn FillRule.as_svg(r: FillRule) -> str {
+    match r {
+        .NonZero => "nonzero",
+        .EvenOdd => "evenodd",
+    }
+}
+
+@derive(std.Eq, std.Json)
+pub struct StrokeStyle {
+    pub paint: Paint,
+    pub width: f64,
+    pub cap: LineCap,
+    pub join: LineJoin,
+    pub miter_limit: f64,
+    pub dash_array: Vec<f64>,
+    pub dash_offset: f64,
+}
+
+pub fn StrokeStyle.solid(color: Rgba, width: f64) -> StrokeStyle {
+    StrokeStyle {
+        paint: .Solid(color),
+        width,
+        cap: .Butt,
+        join: .Miter,
+        miter_limit: 4.0,
+        dash_array: Vec.new<f64>(),
+        dash_offset: 0.0,
+    }
+}
+
+pub fn StrokeStyle.clone_stroke(s: StrokeStyle) -> StrokeStyle {
+    let dashes = Vec.with_capacity<f64>(s.dash_array.len())
+    let i: u64 = 0
+    while i < s.dash_array.len() {
+        dashes.push(s.dash_array[i])
+        i += 1
+    }
+    StrokeStyle {
+        paint: s.paint.clone_paint(),
+        width: s.width,
+        cap: s.cap,
+        join: s.join,
+        miter_limit: s.miter_limit,
+        dash_array: move dashes,
+        dash_offset: s.dash_offset,
+    }
+}
+
+@derive(std.Eq, std.Json)
+pub struct ShapeNode {
+    pub id: str,
+    pub name: str,
+    pub layer: str,
+    pub path: VectorPath,
+    pub transform: Affine,
+    pub fill: Paint,
+    pub fill_rule: FillRule,
+    pub stroke: Option<StrokeStyle>,
+    pub opacity: f64,
+    pub visible: bool,
+}
+
+pub fn ShapeNode.new(id: str, name: str, move path: VectorPath, move fill: Paint) -> ShapeNode {
+    ShapeNode {
+        id: id.clone(),
+        name: name.clone(),
+        layer: "Layer 1",
+        path: move path,
+        transform: Affine.identity(),
+        fill: move fill,
+        fill_rule: .NonZero,
+        stroke: .None,
+        opacity: 1.0,
+        visible: true,
+    }
+}
+
+pub fn ShapeNode.clone_shape(s: ShapeNode) -> ShapeNode {
+    let stroke_copy: Option<StrokeStyle> = match s.stroke {
+        .None => .None,
+        .Some(st) => .Some(st.clone_stroke()),
+    }
+    ShapeNode {
+        id: s.id.clone(),
+        name: s.name.clone(),
+        layer: s.layer.clone(),
+        path: s.path.clone_path(),
+        transform: s.transform,
+        fill: s.fill.clone_paint(),
+        fill_rule: s.fill_rule,
+        stroke: move stroke_copy,
+        opacity: s.opacity,
+        visible: s.visible,
+    }
+}
+
+pub fn ShapeNode.world_bounds(s: ShapeNode) -> Rect {
+    s.path.transform(s.transform).bounds()
+}
+
+@derive(std.Eq, std.Json)
+pub struct Artboard {
+    pub name: str,
+    pub width: u32,
+    pub height: u32,
+    pub background: Rgba,
+}
+
+pub fn Artboard.new(name: str, width: u32, height: u32, background: Rgba) -> Artboard {
+    Artboard {
+        name: name.clone(),
+        width,
+        height,
+        background,
+    }
+}
+
+pub fn Artboard.clone_artboard(a: Artboard) -> Artboard {
+    Artboard {
+        name: a.name.clone(),
+        width: a.width,
+        height: a.height,
+        background: a.background,
+    }
+}
+
+@derive(std.Eq, std.Json)
+pub struct VectorDoc {
+    pub title: str,
+    pub artboard: Artboard,
+    pub shapes: Vec<ShapeNode>,
+}
+
+pub fn VectorDoc.new(title: str, width: u32, height: u32, background: Rgba) -> VectorDoc {
+    VectorDoc {
+        title: title.clone(),
+        artboard: Artboard.new(title, width, height, background),
+        shapes: Vec.new<ShapeNode>(),
+    }
+}
+
+pub fn VectorDoc.add_shape(mut doc: VectorDoc, move shape: ShapeNode) {
+    doc.shapes.push(move shape)
+}
+
+pub fn VectorDoc.clone_doc(doc: VectorDoc) -> VectorDoc {
+    let out = Vec.with_capacity<ShapeNode>(doc.shapes.len())
+    let i: u64 = 0
+    while i < doc.shapes.len() {
+        out.push(doc.shapes[i].clone_shape())
+        i += 1
+    }
+    VectorDoc {
+        title: doc.title.clone(),
+        artboard: doc.artboard.clone_artboard(),
+        shapes: move out,
+    }
+}
+
+pub fn doc_to_json(doc: VectorDoc) -> str {
+    std.json.encode(doc)
+}
+
+pub fn doc_from_json(text: str) -> VectorDoc fails { std.json.Bad } {
+    std.json.decode<VectorDoc>(text)?
+}
+
+// --- Alignment & Distribution Helpers ---
+
+@derive(Copy, std.Eq, std.Json)
+pub enum AlignAxis {
+    Left,
+    CenterX,
+    Right,
+    Top,
+    CenterY,
+    Bottom,
+}
+
+/// Align selected shape indices against their combined bounding box.
+pub fn align_shapes(mut doc: VectorDoc, indices: [u64], axis: AlignAxis) {
+    if indices.len() < 2 {
+        return
+    }
+    let bounds = Vec.with_capacity<Rect>(indices.len())
+    let union_r = Rect.empty()
+    let i: u64 = 0
+    while i < indices.len() {
+        let idx = indices[i]
+        if idx < doc.shapes.len() {
+            let b = doc.shapes[idx].world_bounds()
+            union_r = Rect.union(union_r, b)
+            bounds.push(b)
+        } else {
+            bounds.push(Rect.empty())
+        }
+        i += 1
+    }
+    let k: u64 = 0
+    while k < indices.len() {
+        let idx = indices[k]
+        if idx < doc.shapes.len() {
+            let b = bounds[k]
+            let dx = 0.0
+            let dy = 0.0
+            match axis {
+                .Left => { dx = union_r.x - b.x },
+                .CenterX => { dx = union_r.center_x() - b.center_x() },
+                .Right => { dx = union_r.right() - b.right() },
+                .Top => { dy = union_r.y - b.y },
+                .CenterY => { dy = union_r.center_y() - b.center_y() },
+                .Bottom => { dy = union_r.bottom() - b.bottom() },
+            }
+            doc.shapes[idx].transform = Affine.translate(dx, dy).then(doc.shapes[idx].transform)
+        }
+        k += 1
+    }
+}
+
+/// Distribute selected shapes evenly by horizontal center between the leftmost and rightmost.
+pub fn distribute_shapes_x(mut doc: VectorDoc, indices: [u64]) {
+    if indices.len() < 3 {
+        return
+    }
+    let order = Vec.with_capacity<u64>(indices.len())
+    let centers = Vec.with_capacity<f64>(indices.len())
+    let i: u64 = 0
+    while i < indices.len() {
+        let idx = indices[i]
+        if idx < doc.shapes.len() {
+            order.push(idx)
+            centers.push(doc.shapes[idx].world_bounds().center_x())
+        }
+        i += 1
+    }
+    let n = order.len()
+    if n < 3 {
+        return
+    }
+    // Insertion sort by center_x
+    let a: u64 = 1
+    while a < n {
+        let key_idx = order[a]
+        let key_cx = centers[a]
+        let b = a
+        while b > 0 && centers[b - 1] > key_cx {
+            order[b] = order[b - 1]
+            centers[b] = centers[b - 1]
+            b -= 1
+        }
+        order[b] = key_idx
+        centers[b] = key_cx
+        a += 1
+    }
+    let start_cx = centers[0]
+    let end_cx = centers[n - 1]
+    let step = (end_cx - start_cx) / (n - 1).to_f64()
+    let k: u64 = 1
+    while k + 1 < n {
+        let target_cx = start_cx + step * k.to_f64()
+        let dx = target_cx - centers[k]
+        let idx = order[k]
+        doc.shapes[idx].transform = Affine.translate(dx, 0.0).then(doc.shapes[idx].transform)
+        k += 1
+    }
+}
+
+/// Distribute selected shapes evenly by vertical center between the topmost and bottommost.
+pub fn distribute_shapes_y(mut doc: VectorDoc, indices: [u64]) {
+    if indices.len() < 3 {
+        return
+    }
+    let order = Vec.with_capacity<u64>(indices.len())
+    let centers = Vec.with_capacity<f64>(indices.len())
+    let i: u64 = 0
+    while i < indices.len() {
+        let idx = indices[i]
+        if idx < doc.shapes.len() {
+            order.push(idx)
+            centers.push(doc.shapes[idx].world_bounds().center_y())
+        }
+        i += 1
+    }
+    let n = order.len()
+    if n < 3 {
+        return
+    }
+    let a: u64 = 1
+    while a < n {
+        let key_idx = order[a]
+        let key_cy = centers[a]
+        let b = a
+        while b > 0 && centers[b - 1] > key_cy {
+            order[b] = order[b - 1]
+            centers[b] = centers[b - 1]
+            b -= 1
+        }
+        order[b] = key_idx
+        centers[b] = key_cy
+        a += 1
+    }
+    let start_cy = centers[0]
+    let end_cy = centers[n - 1]
+    let step = (end_cy - start_cy) / (n - 1).to_f64()
+    let k: u64 = 1
+    while k + 1 < n {
+        let target_cy = start_cy + step * k.to_f64()
+        let dy = target_cy - centers[k]
+        let idx = order[k]
+        doc.shapes[idx].transform = Affine.translate(0.0, dy).then(doc.shapes[idx].transform)
+        k += 1
+    }
+}
+
+// --- Bounded EditHistory Undo/Redo ---
+
+@derive(std.Eq, std.Json)
+pub struct HistoryEntry {
+    pub label: str,
+    pub doc: VectorDoc,
+    pub rev: u64,
+}
+
+/// Bounded linear undo/redo history stack with clean/dirty save-point tracking.
+pub struct EditHistory {
+    pub current: VectorDoc,
+    pub current_rev: u64,
+    pub saved_rev: u64,
+    pub max_entries: u64,
+    pub undo_stack: Vec<HistoryEntry>,
+    pub redo_stack: Vec<HistoryEntry>,
+}
+
+pub fn EditHistory.new(move initial: VectorDoc) -> EditHistory {
+    EditHistory.with_limit(move initial, 256)
+}
+
+pub fn EditHistory.with_limit(move initial: VectorDoc, max_entries: u64) -> EditHistory {
+    EditHistory {
+        current: move initial,
+        current_rev: 1,
+        saved_rev: 1,
+        max_entries: if max_entries == 0 { 1 } else { max_entries },
+        undo_stack: Vec.new<HistoryEntry>(),
+        redo_stack: Vec.new<HistoryEntry>(),
+    }
+}
+
+pub fn EditHistory.can_undo(h: EditHistory) -> bool {
+    h.undo_stack.len() > 0
+}
+
+pub fn EditHistory.can_redo(h: EditHistory) -> bool {
+    h.redo_stack.len() > 0
+}
+
+pub fn EditHistory.undo_len(h: EditHistory) -> u64 {
+    h.undo_stack.len()
+}
+
+pub fn EditHistory.redo_len(h: EditHistory) -> u64 {
+    h.redo_stack.len()
+}
+
+pub fn EditHistory.is_dirty(h: EditHistory) -> bool {
+    h.current_rev != h.saved_rev
+}
+
+pub fn EditHistory.mark_saved(mut h: EditHistory) {
+    h.saved_rev = h.current_rev
+}
+
+pub fn EditHistory.undo_label(h: EditHistory) -> Option<str> {
+    let n = h.undo_stack.len()
+    if n == 0 {
+        return .None
+    }
+    .Some(h.undo_stack[n - 1].label.clone())
+}
+
+pub fn EditHistory.redo_label(h: EditHistory) -> Option<str> {
+    let n = h.redo_stack.len()
+    if n == 0 {
+        return .None
+    }
+    .Some(h.redo_stack[n - 1].label.clone())
+}
+
+pub fn EditHistory.push(mut h: EditHistory, label: str, move next_doc: VectorDoc) {
+    let prev = std.mem.replace(mut h.current, move next_doc)
+    let prev_rev = h.current_rev
+    h.current_rev += 1
+    h.undo_stack.push(HistoryEntry {
+        label: label.clone(),
+        doc: move prev,
+        rev: prev_rev,
+    })
+    h.redo_stack.clear()
+    if h.undo_stack.len() > h.max_entries {
+        let trimmed = Vec.with_capacity<HistoryEntry>(h.max_entries)
+        let drop_n = h.undo_stack.len() - h.max_entries
+        let i = drop_n
+        while i < h.undo_stack.len() {
+            trimmed.push(HistoryEntry {
+                label: h.undo_stack[i].label.clone(),
+                doc: h.undo_stack[i].doc.clone_doc(),
+                rev: h.undo_stack[i].rev,
+            })
+            i += 1
+        }
+        h.undo_stack = move trimmed
+    }
+}
+
+pub fn EditHistory.undo(mut h: EditHistory) -> Option<str> {
+    let entry = h.undo_stack.pop() catch { std.NotFound { .. } => { return .None } }
+    let lbl = entry.label.clone()
+    let prev_cur = std.mem.replace(mut h.current, move entry.doc)
+    let prev_rev = h.current_rev
+    h.current_rev = entry.rev
+    h.redo_stack.push(HistoryEntry {
+        label: lbl.clone(),
+        doc: move prev_cur,
+        rev: prev_rev,
+    })
+    .Some(move lbl)
+}
+
+pub fn EditHistory.redo(mut h: EditHistory) -> Option<str> {
+    let entry = h.redo_stack.pop() catch { std.NotFound { .. } => { return .None } }
+    let lbl = entry.label.clone()
+    let prev_cur = std.mem.replace(mut h.current, move entry.doc)
+    let prev_rev = h.current_rev
+    h.current_rev = entry.rev
+    h.undo_stack.push(HistoryEntry {
+        label: lbl.clone(),
+        doc: move prev_cur,
+        rev: prev_rev,
+    })
+    .Some(move lbl)
+}

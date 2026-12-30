@@ -1,0 +1,6 @@
+Package {
+    name: "vectorcraft_blood"
+    version: "0.1.0"
+    entry: "vectorcraft_blood.main"
+    caps: [.Fs, .Env, .Stdio]
+}

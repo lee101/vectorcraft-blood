@@ -1,0 +1,458 @@
+namespace vectorcraft_blood
+
+priv fn approx_eq(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+// --- 1. Path Math, Affine & Bounds ---
+
+test "path: affine composition and inversion round-trip" {
+    let m = Affine.translate(30.0, -12.0).then(Affine.rotate_deg(35.0)).then(Affine.scale(2.0, 0.5))
+    let inv = m.invert() ?? { assert false; return }
+    let p = Point.new(14.5, -7.25)
+    let tp = m.apply(p)
+    let back = inv.apply(tp)
+    assert approx_eq(back.x, p.x, 1e-6)
+    assert approx_eq(back.y, p.y, 1e-6)
+    assert Affine.identity().is_identity()
+    assert !m.is_identity()
+}
+
+test "path: De Casteljau flattening and bounds accuracy" {
+    let p = VectorPath.new()
+    p.move_to(0.0, 0.0)
+    p.cubic_to(0.0, 100.0, 100.0, 100.0, 100.0, 0.0)
+    let subs = p.flatten(0.25)
+    assert subs.len() == 1
+    assert subs[0].points.len() > 8
+    let b = p.bounds()
+    assert approx_eq(b.x, 0.0, 1e-3)
+    assert approx_eq(b.w, 100.0, 1e-3)
+    // Cubic arch peak at t=0.5 is 0.75 * 100 = 75.0
+    assert approx_eq(b.h, 75.0, 0.5)
+}
+
+test "path: primitives rect, rounded_rect, ellipse, polygon, star" {
+    let r = VectorPath.rect(10.0, 20.0, 80.0, 40.0).bounds()
+    assert approx_eq(r.x, 10.0, 1e-6) && approx_eq(r.y, 20.0, 1e-6)
+    assert approx_eq(r.w, 80.0, 1e-6) && approx_eq(r.h, 40.0, 1e-6)
+
+    let rr = VectorPath.rounded_rect(0.0, 0.0, 100.0, 60.0, 12.0).bounds()
+    assert approx_eq(rr.w, 100.0, 0.5) && approx_eq(rr.h, 60.0, 0.5)
+
+    let el = VectorPath.ellipse(50.0, 50.0, 30.0, 20.0).bounds()
+    assert approx_eq(el.x, 20.0, 0.5) && approx_eq(el.w, 60.0, 0.5)
+    assert approx_eq(el.y, 30.0, 0.5) && approx_eq(el.h, 40.0, 0.5)
+
+    let poly = VectorPath.polygon(0.0, 0.0, 10.0, 6, 0.0)
+    assert poly.commands.len() == 7
+
+    let st = VectorPath.star(0.0, 0.0, 20.0, 10.0, 5, -90.0)
+    assert st.commands.len() == 11
+}
+
+test "path: SVG d parser and serializer round-trip (absolute and relative)" {
+    let orig = VectorPath.new()
+    orig.move_to(10.5, 20.25)
+    orig.line_to(40.0, 20.25)
+    orig.quad_to(60.0, 50.0, 80.0, 20.0)
+    orig.cubic_to(90.0, 0.0, 100.0, 40.0, 110.0, 20.0)
+    orig.close()
+
+    let d = orig.to_svg_d()
+    let parsed = parse_svg_path_d(d)
+    assert parsed == orig
+
+    // Relative commands: m, h, v, l, z
+    let rel = parse_svg_path_d("m 10 10 h 20 v 30 l -20 0 z")
+    let rb = rel.bounds()
+    assert approx_eq(rb.x, 10.0, 1e-6)
+    assert approx_eq(rb.y, 10.0, 1e-6)
+    assert approx_eq(rb.w, 20.0, 1e-6)
+    assert approx_eq(rb.h, 30.0, 1e-6)
+}
+
+// --- 2. Document, JSON, Alignment & History ---
+
+test "doc: VectorDoc JSON round-trip preserves artboard, gradients, and strokes" {
+    let orig = scene_geometric_badge()
+    let encoded = doc_to_json(orig)
+    assert encoded.contains("Geometric Badge")
+    let decoded = doc_from_json(encoded) catch { _ => { assert false; return } }
+    assert decoded == orig
+}
+
+test "doc: alignment and distribution helpers" {
+    let doc = VectorDoc.new("Align Test", 200, 100, Rgba.white())
+    doc.add_shape(ShapeNode.new("a", "A", VectorPath.rect(10.0, 10.0, 20.0, 20.0), .Solid(Rgba.black())))
+    doc.add_shape(ShapeNode.new("b", "B", VectorPath.rect(35.0, 40.0, 20.0, 20.0), .Solid(Rgba.black())))
+    doc.add_shape(ShapeNode.new("c", "C", VectorPath.rect(110.0, 70.0, 20.0, 20.0), .Solid(Rgba.black())))
+
+    let idxs = Vec.with_capacity<u64>(3)
+    idxs.push(0)
+    idxs.push(1)
+    idxs.push(2)
+    align_shapes(mut doc, idxs.view_of(), .Top)
+    assert approx_eq(doc.shapes[0].world_bounds().y, 10.0, 1e-6)
+    assert approx_eq(doc.shapes[1].world_bounds().y, 10.0, 1e-6)
+    assert approx_eq(doc.shapes[2].world_bounds().y, 10.0, 1e-6)
+
+    distribute_shapes_x(mut doc, idxs.view_of())
+    let c0 = doc.shapes[0].world_bounds().center_x()
+    let c1 = doc.shapes[1].world_bounds().center_x()
+    let c2 = doc.shapes[2].world_bounds().center_x()
+    assert approx_eq(c1 - c0, c2 - c1, 1e-6)
+}
+
+test "doc: EditHistory undo, redo, dirty tracking, and max_entries bound" {
+    let h = EditHistory.with_limit(VectorDoc.new("V0", 64, 64, Rgba.white()), 2)
+    assert !h.can_undo() && !h.can_redo() && !h.is_dirty()
+
+    h.push("Edit 1", VectorDoc.new("V1", 64, 64, Rgba.white()))
+    h.push("Edit 2", VectorDoc.new("V2", 64, 64, Rgba.white()))
+    h.push("Edit 3", VectorDoc.new("V3", 64, 64, Rgba.white()))
+    assert h.undo_len() == 2 // bounded at 2
+    assert h.is_dirty()
+    assert (h.undo_label() ?? "") == "Edit 3"
+
+    let u1 = h.undo() ?? ""
+    assert u1 == "Edit 3"
+    assert h.current.title == "V2"
+    assert h.can_redo()
+    assert (h.redo_label() ?? "") == "Edit 3"
+
+    h.mark_saved()
+    assert !h.is_dirty()
+    let r1 = h.redo() ?? ""
+    assert r1 == "Edit 3"
+    assert h.current.title == "V3"
+    assert h.is_dirty()
+}
+
+// --- 3. Rasterizer, Winding Rules, Gradients, Strokes, PNG/PPM ---
+
+priv fn make_nested_squares(rule: FillRule) -> VectorDoc {
+    let p = VectorPath.new()
+    p.move_to(10.0, 10.0)
+    p.line_to(50.0, 10.0)
+    p.line_to(50.0, 50.0)
+    p.line_to(10.0, 50.0)
+    p.close()
+    p.move_to(22.0, 22.0)
+    p.line_to(38.0, 22.0)
+    p.line_to(38.0, 38.0)
+    p.line_to(22.0, 38.0)
+    p.close()
+    let doc = VectorDoc.new("Winding", 60, 60, Rgba.white())
+    let sh = ShapeNode.new("sq", "Sq", move p, .Solid(Rgba.rgb(20, 40, 220)))
+    sh.fill_rule = rule
+    doc.add_shape(move sh)
+    doc
+}
+
+test "raster: NonZero vs EvenOdd winding rule on nested concentric squares" {
+    // Outer square CW, inner square also CW -> NonZero fills center, EvenOdd leaves center hollow!
+    let img_nz = render_doc(make_nested_squares(.NonZero))
+    let img_eo = render_doc(make_nested_squares(.EvenOdd))
+
+    // Ring pixel (15, 30) should be blue in both
+    assert img_nz.get(15, 30).b > 200 && img_nz.get(15, 30).r < 40
+    assert img_eo.get(15, 30).b > 200 && img_eo.get(15, 30).r < 40
+    // Center pixel (30, 30) should be blue in NonZero, white in EvenOdd
+    assert img_nz.get(30, 30).b > 200 && img_nz.get(30, 30).r < 40
+    assert img_eo.get(30, 30).r > 240 && img_eo.get(30, 30).g > 240 && img_eo.get(30, 30).b > 240
+}
+
+test "raster: linear and radial gradient sampling and rendering" {
+    let stops = Vec.with_capacity<GradientStop>(2)
+    stops.push(GradientStop.new(0.0, Rgba.rgb(255, 0, 0)))
+    stops.push(GradientStop.new(1.0, Rgba.rgb(0, 0, 255)))
+    let lg = Paint.LinearGradient(LinearGradient { x1: 0.0, y1: 0.0, x2: 100.0, y2: 0.0, stops: move stops })
+    let c_left = sample_paint(lg, Point.new(0.0, 0.0))
+    let c_mid = sample_paint(lg, Point.new(50.0, 0.0))
+    let c_right = sample_paint(lg, Point.new(100.0, 0.0))
+    assert c_left.r == 255 && c_left.b == 0
+    assert c_mid.r > 120 && c_mid.r < 135 && c_mid.b > 120 && c_mid.b < 135
+    assert c_right.r == 0 && c_right.b == 255
+
+    let rstops = Vec.with_capacity<GradientStop>(2)
+    rstops.push(GradientStop.new(0.0, Rgba.white()))
+    rstops.push(GradientStop.new(1.0, Rgba.black()))
+    let rg = Paint.RadialGradient(RadialGradient { cx: 32.0, cy: 32.0, r: 24.0, stops: move rstops })
+    assert sample_paint(rg, Point.new(32.0, 32.0)).r == 255
+    assert sample_paint(rg, Point.new(56.0, 32.0)).r == 0
+}
+
+test "raster: antialiased edge produces intermediate coverage and alpha compositing blends" {
+    let doc = VectorDoc.new("AA", 40, 40, Rgba.white())
+    let sh = ShapeNode.new("tri", "Tri", VectorPath.polygon(20.0, 20.0, 14.0, 3, -90.0), .Solid(Rgba.rgb(0, 0, 0)))
+    doc.add_shape(move sh)
+    let img = render_doc(doc)
+    // Expect at least some antialiased gray pixels strictly between 10 and 245
+    let gray_count: u64 = 0
+    let i: u64 = 0
+    while i < img.pixels.len() {
+        let p = img.pixels[i]
+        if p.r > 10 && p.r < 245 {
+            gray_count += 1
+        }
+        i += 1
+    }
+    assert gray_count >= 10
+
+    // Semi-transparent red over white -> light pink
+    let blended = blend_over(Rgba.white(), Rgba.rgb(255, 0, 0), 0.5)
+    assert blended.r == 255 && blended.g > 120 && blended.g < 135 && blended.b > 120 && blended.b < 135
+}
+
+test "raster: dashed stroke leaves gaps and square cap extends beyond endpoint" {
+    let doc = VectorDoc.new("Stroke", 100, 40, Rgba.white())
+    let line = ShapeNode.new("d", "D", VectorPath.line(10.0, 20.0, 90.0, 20.0), .None)
+    let st = StrokeStyle.solid(Rgba.black(), 6.0)
+    st.dash_array.push(10.0)
+    st.dash_array.push(10.0)
+    line.stroke = .Some(move st)
+    doc.add_shape(move line)
+    let img = render_doc(doc)
+    // x=15 is in first dash (10..20) -> dark; x=25 is in first gap (20..30) -> white
+    assert img.get(15, 20).r < 20
+    assert img.get(25, 20).r > 240
+
+    // Square cap test: line from x=20..40 with width=10 extends to x=15..45
+    let doc2 = VectorDoc.new("Cap", 60, 40, Rgba.white())
+    let l2 = ShapeNode.new("c", "C", VectorPath.line(20.0, 20.0, 40.0, 20.0), .None)
+    let st2 = StrokeStyle.solid(Rgba.black(), 10.0)
+    st2.cap = .Square
+    l2.stroke = .Some(move st2)
+    doc2.add_shape(move l2)
+    let img2 = render_doc(doc2)
+    assert img2.get(17, 20).r < 20
+    assert img2.get(12, 20).r > 240
+}
+
+test "raster: PNG and PPM encoders produce valid headers and byte sizes" {
+    let img = render_doc(scene_geometric_badge())
+    let png = encode_png(img)
+    assert png.len() > 64
+    // PNG magic: 137 80 78 71 13 10 26 10
+    assert png[0] == 137 && png[1] == 80 && png[2] == 78 && png[3] == 71
+
+    let ppm = encode_ppm(img)
+    assert ppm[0] == 80 && ppm[1] == 54 // "P6"
+    assert ppm.len() > 320 * 200 * 3
+}
+
+// --- 4. SVG Export & Import ---
+
+test "svg: exporter emits valid SVG 1.1 with defs, gradients, layers, transforms, and strokes" {
+    let svg = export_svg(scene_radial_solar())
+    assert svg.contains("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"320\" height=\"200\"")
+    assert svg.contains("<defs>")
+    assert svg.contains("<radialGradient")
+    assert svg.contains("gradientUnits=\"userSpaceOnUse\"")
+    assert svg.contains("<g id=\"Orbits\">")
+    assert svg.contains("transform=\"matrix(")
+    assert svg.contains("stroke-dasharray=\"6 4\"")
+    assert svg.contains("</svg>")
+}
+
+test "svg: importer parses rect, circle, ellipse, line, polygon, and path elements" {
+    let sample = "<svg width=\"200\" height=\"120\"><g id=\"Art\"><rect id=\"r1\" x=\"10\" y=\"10\" width=\"40\" height=\"20\" fill=\"#ff0000\"/><circle id=\"c1\" cx=\"80\" cy=\"40\" r=\"15\" fill=\"#00ff00\"/><ellipse id=\"e1\" cx=\"130\" cy=\"40\" rx=\"20\" ry=\"10\" fill=\"#0000ff\"/><line id=\"l1\" x1=\"10\" y1=\"90\" x2=\"180\" y2=\"90\" stroke=\"#111111\" stroke-width=\"3\" stroke-linecap=\"round\"/><polygon id=\"p1\" points=\"20,60 40,80 10,80\" fill=\"#ffaa00\"/><path id=\"pa1\" d=\"M100 80 L140 80 L120 110 Z\" fill=\"#aa00ff\" fill-rule=\"evenodd\"/></g></svg>"
+    let doc = import_svg(sample)
+    assert doc.artboard.width == 200 && doc.artboard.height == 120
+    assert doc.shapes.len() == 6
+    assert doc.shapes[0].id == "r1" && doc.shapes[0].layer == "Art"
+    assert doc.shapes[3].id == "l1" && doc.shapes[3].fill.is_none()
+    assert doc.shapes[5].fill_rule == .EvenOdd
+
+    // Rendering the imported SVG produces non-blank imagery
+    let img = render_doc(doc)
+    assert img.get(20, 20).r > 200 && img.get(20, 20).g < 20
+    assert img.get(80, 40).g > 200 && img.get(80, 40).r < 20
+}
+
+test "svg: entity unescaping, defs skipping, group stack, scientific notation, and miterlimit" {
+    let doc = VectorDoc.new("Escape", 120, 80, Rgba.white())
+    let sh = ShapeNode.new("a&b\"<c>", "S", VectorPath.rect(10.0, 10.0, 20.0, 20.0), .Solid(Rgba.rgb(255, 0, 0)))
+    sh.layer = "Icons & Badges"
+    let st = StrokeStyle.solid(Rgba.black(), 2.0)
+    st.miter_limit = 7.5
+    sh.stroke = .Some(move st)
+    doc.add_shape(move sh)
+
+    let exported = export_svg(doc)
+    assert exported.contains("id=\"Icons &amp; Badges\"")
+    assert exported.contains("id=\"a&amp;b&quot;&lt;c&gt;\"")
+
+    let reimp = import_svg(exported)
+    assert reimp.shapes.len() == 2 // artboard-bg + shape
+    assert reimp.shapes[1].layer == "Icons & Badges"
+    assert reimp.shapes[1].id == "a&b\"<c>"
+    match reimp.shapes[1].stroke {
+        .Some(rs) => { assert approx_eq(rs.miter_limit, 7.5, 1e-3) },
+        .None => { assert false },
+    }
+
+    let complex = "<svg viewBox=\"0 0 1e2 5e1\"><defs><clipPath><rect x=\"0\" y=\"0\" width=\"10\" height=\"10\"/></clipPath></defs><g id=\"Outer\"><rect id=\"in\" x=\"5\" y=\"5\" width=\"10\" height=\"10\" ry=\"2\" fill=\"#00ff00\"/></g><rect id=\"out\" x=\"20\" y=\"5\" width=\"10\" height=\"10\" fill=\"#0000ff\"/><g id=\"empty\"/><rect id=\"still-root\" x=\"40\" y=\"5\" width=\"10\" height=\"10\" transform=\"translate(1e1, 2e0)\"/></svg>"
+    let cd = import_svg(complex)
+    assert cd.artboard.width == 100 && cd.artboard.height == 50
+    assert cd.shapes.len() == 3
+    assert cd.shapes[0].layer == "Outer"
+    assert cd.shapes[1].layer == "Layer 1"
+    assert cd.shapes[2].layer == "Layer 1"
+    assert approx_eq(cd.shapes[2].transform.e, 10.0, 1e-6)
+    assert approx_eq(cd.shapes[2].transform.f, 2.0, 1e-6)
+}
+
+// --- 5. AI Integration (Consent, Trailing-Slash Normalization, JSON Escaping, Errors) ---
+
+priv layer MockOkAiHttp: AiHttp {
+    fn post_json(url: str, auth_header: str, auth_value: str, body: str) -> HttpResponse fails { AiError } {
+        let _ = auth_header
+        let _ = auth_value
+        // Echo url and body check via valid JSON
+        assert !url.contains("//v1") && !url.contains("//api")
+        assert body.contains("quote \\\"test\\\"")
+        HttpResponse {
+            status: 200,
+            body: "{\"id\":\"vec-42\",\"url\":\"https://cdn.example/out.svg\",\"svg\":\"<svg/>\"}",
+        }
+    }
+}
+
+priv layer Mock402AiHttp: AiHttp {
+    fn post_json(url: str, auth_header: str, auth_value: str, body: str) -> HttpResponse fails { AiError } {
+        let _ = url
+        let _ = auth_header
+        let _ = auth_value
+        let _ = body
+        HttpResponse { status: 402, body: "{\"error\":\"no credits\"}" }
+    }
+}
+
+priv layer Mock429AiHttp: AiHttp {
+    fn post_json(url: str, auth_header: str, auth_value: str, body: str) -> HttpResponse fails { AiError } {
+        let _ = url
+        let _ = auth_header
+        let _ = auth_value
+        let _ = body
+        HttpResponse { status: 429, body: "{\"error\":\"slow down\"}" }
+    }
+}
+
+test "ai: consent ledger blocks unapproved connections before any HTTP call" {
+    let ledger = ConsentLedger.new()
+    let conn = AiConnection.openpaths("op-1")
+    let req = AiJobRequest {
+        action: .VectorizeImage,
+        prompt: "quote \"test\"",
+        width: 320,
+        height: 200,
+        source_image_ref: .None,
+    }
+    provide { MockOkAiHttp } {
+        let res = try submit_ai_job(conn, ledger, "sk-test", req)
+        match res {
+            .Ok(_) => { assert false },
+            .Err(err) => { assert err.kind == .ConsentRequired },
+        }
+    }
+}
+
+test "ai: trailing slash normalization, JSON escaping, and all 3 providers" {
+    let ledger = ConsentLedger.new()
+    let op = AiConnection.openpaths("op-1")
+    op.endpoint = "https://openpaths.io///"
+    let mg = AiConnection.manifoldgen("mg-1")
+    mg.endpoint = "https://manifoldgen.com/"
+    let nw = AiConnection.netwrck("nw-1")
+    nw.endpoint = "https://netwrck.com//"
+    ledger.approve(op.id)
+    ledger.approve(mg.id)
+    ledger.approve(nw.id)
+
+    let req = AiJobRequest {
+        action: .GenerateVectorArt,
+        prompt: "badge with quote \"test\"",
+        width: 512,
+        height: 512,
+        source_image_ref: .None,
+    }
+    provide { MockOkAiHttp } {
+        let r1 = submit_ai_job(op, ledger, "sk-1", req) catch { _ => { assert false; return } }
+        assert r1.endpoint_used == "https://openpaths.io/v1/images/generations"
+        assert r1.job_id == "vec-42"
+
+        let r2 = submit_ai_job(mg, ledger, "sk-2", req) catch { _ => { assert false; return } }
+        assert r2.endpoint_used == "https://manifoldgen.com/api/v1/generate"
+
+        let r3 = submit_ai_job(nw, ledger, "sk-3", req) catch { _ => { assert false; return } }
+        assert r3.endpoint_used == "https://netwrck.com/api/ai/generate"
+    }
+}
+
+test "ai: maps HTTP 402 and 429 to PaymentRequired and RateLimited errors" {
+    let ledger = ConsentLedger.new()
+    let conn = AiConnection.manifoldgen("mg-err")
+    ledger.approve(conn.id)
+    let req = AiJobRequest {
+        action: .VectorizeImage,
+        prompt: "icon",
+        width: 128,
+        height: 128,
+        source_image_ref: .Some("file://icon.png"),
+    }
+    provide { Mock402AiHttp } {
+        let res = try submit_ai_job(conn, ledger, "sk-test", req)
+        match res {
+            .Ok(_) => { assert false },
+            .Err(err) => { assert err.kind == .PaymentRequired },
+        }
+    }
+    provide { Mock429AiHttp } {
+        let res = try submit_ai_job(conn, ledger, "sk-test", req)
+        match res {
+            .Ok(_) => { assert false },
+            .Err(err) => { assert err.kind == .RateLimited },
+        }
+    }
+}
+
+priv layer MockUnicodeSvgAiHttp: AiHttp {
+    fn post_json(url: str, auth_header: str, auth_value: str, body: str) -> HttpResponse fails { AiError } {
+        let _ = url
+        let _ = auth_header
+        let _ = auth_value
+        let _ = body
+        HttpResponse {
+            status: 200,
+            body: "{\"id\":\"vec-\\u0031\\u0032\",\"url\":\"https://cdn.example/a\\u0026b.svg\",\"svg\":\"\\u003csvg\\u003e\\u003c/svg\\u003e\"}",
+        }
+    }
+}
+
+test "ai: decodes unicode JSON escapes in SVG payloads and rejects empty endpoint" {
+    let ledger = ConsentLedger.new()
+    let conn = AiConnection.openpaths("op-u")
+    ledger.approve(conn.id)
+    let req = AiJobRequest {
+        action: .VectorizeImage,
+        prompt: "logo",
+        width: 64,
+        height: 64,
+        source_image_ref: .None,
+    }
+    provide { MockUnicodeSvgAiHttp } {
+        let r = submit_ai_job(conn, ledger, "sk-u", req) catch { _ => { assert false; return } }
+        assert r.job_id == "vec-12"
+        assert r.output_url == "https://cdn.example/a&b.svg"
+        assert (r.svg_payload ?? "") == "<svg></svg>"
+
+        conn.endpoint = "///"
+        let bad = try submit_ai_job(conn, ledger, "sk-u", req)
+        match bad {
+            .Ok(_) => { assert false },
+            .Err(err) => { assert err.kind == .ProviderFailure },
+        }
+    }
+}

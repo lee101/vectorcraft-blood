@@ -1,0 +1,5 @@
+.blood/
+visualbench/blood/
+visualbench/ref/
+visualbench/diff/
+*.ppm

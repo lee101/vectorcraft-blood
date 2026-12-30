@@ -1,0 +1,759 @@
+namespace vectorcraft_blood
+
+priv fn xml_escape(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    let run_start: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 38 || b == 60 || b == 62 || b == 34 || b == 39 {
+            if i > run_start {
+                out.push(s[run_start..i])
+            }
+            if b == 38 { out.push("&amp;") }
+            else if b == 60 { out.push("&lt;") }
+            else if b == 62 { out.push("&gt;") }
+            else if b == 34 { out.push("&quot;") }
+            else { out.push("&apos;") }
+            run_start = i + 1
+        }
+        i += 1
+    }
+    if run_start < s.len() {
+        out.push(s[run_start..s.len()])
+    }
+    out
+}
+
+priv fn emit_stops(mut defs: str, stops: [GradientStop]) {
+    let i: u64 = 0
+    while i < stops.len() {
+        let st = stops[i]
+        let off = fmt_f64(st.offset * 100.0)
+        let hex = st.color.to_hex_rgb()
+        if st.color.a < 255 {
+            let op = fmt_f64(st.color.alpha_f64())
+            defs.push("      <stop offset=\"${off}%\" stop-color=\"${hex}\" stop-opacity=\"${op}\"/>\n")
+        } else {
+            defs.push("      <stop offset=\"${off}%\" stop-color=\"${hex}\"/>\n")
+        }
+        i += 1
+    }
+}
+
+priv fn register_paint_def(paint: Paint, mut defs: str, mut next_id: u64) -> (str, Option<f64>) {
+    match paint {
+        .None => ("none", .None),
+        .Solid(c) => {
+            let op: Option<f64> = if c.a < 255 { .Some(c.alpha_f64()) } else { .None }
+            (c.to_hex_rgb(), op)
+        },
+        .LinearGradient(g) => {
+            let gid = "grad-${next_id}"
+            next_id += 1
+            defs.push("    <linearGradient id=\"${gid}\" gradientUnits=\"userSpaceOnUse\" x1=\"${fmt_f64(g.x1)}\" y1=\"${fmt_f64(g.y1)}\" x2=\"${fmt_f64(g.x2)}\" y2=\"${fmt_f64(g.y2)}\">\n")
+            emit_stops(mut defs, g.stops.view_of())
+            defs.push("    </linearGradient>\n")
+            ("url(#${gid})", .None)
+        },
+        .RadialGradient(g) => {
+            let gid = "grad-${next_id}"
+            next_id += 1
+            defs.push("    <radialGradient id=\"${gid}\" gradientUnits=\"userSpaceOnUse\" cx=\"${fmt_f64(g.cx)}\" cy=\"${fmt_f64(g.cy)}\" r=\"${fmt_f64(g.r)}\">\n")
+            emit_stops(mut defs, g.stops.view_of())
+            defs.push("    </radialGradient>\n")
+            ("url(#${gid})", .None)
+        },
+    }
+}
+
+/// Export a `VectorDoc` as clean SVG 1.1 with `<defs>` gradients, layer groups, transforms, and strokes.
+pub fn export_svg(doc: VectorDoc) -> str {
+    let w = doc.artboard.width
+    let h = doc.artboard.height
+    let defs = ""
+    let body = ""
+    let next_grad_id: u64 = 0
+
+    // Background artboard rect
+    let bg = doc.artboard.background
+    if bg.a > 0 {
+        body.push("  <rect id=\"artboard-bg\" x=\"0\" y=\"0\" width=\"${w}\" height=\"${h}\" fill=\"${bg.to_hex_rgb()}\"")
+        if bg.a < 255 {
+            body.push(" fill-opacity=\"${fmt_f64(bg.alpha_f64())}\"")
+        }
+        body.push("/>\n")
+    }
+
+    // Group consecutive shapes by layer name while preserving z-order
+    let cur_layer = ""
+    let layer_open = false
+    let i: u64 = 0
+    while i < doc.shapes.len() {
+        let shape = doc.shapes[i]
+        if !shape.visible {
+            i += 1
+            continue
+        }
+        if !layer_open || shape.layer != cur_layer {
+            if layer_open {
+                body.push("  </g>\n")
+            }
+            cur_layer = shape.layer.clone()
+            body.push("  <g id=\"${xml_escape(cur_layer)}\">\n")
+            layer_open = true
+        }
+
+        let (fill_attr, fill_op) = register_paint_def(shape.fill, mut defs, mut next_grad_id)
+        let d_str = shape.path.to_svg_d()
+        body.push("    <path id=\"${xml_escape(shape.id)}\" d=\"${d_str}\"")
+        if !shape.transform.is_identity() {
+            let m = shape.transform
+            body.push(" transform=\"matrix(${fmt_f64(m.a)} ${fmt_f64(m.b)} ${fmt_f64(m.c)} ${fmt_f64(m.d)} ${fmt_f64(m.e)} ${fmt_f64(m.f)})\"")
+        }
+        body.push(" fill=\"${fill_attr}\"")
+        match fill_op {
+            .Some(op) => { body.push(" fill-opacity=\"${fmt_f64(op)}\"") },
+            .None => {},
+        }
+        if shape.fill_rule == .EvenOdd {
+            body.push(" fill-rule=\"evenodd\"")
+        }
+        match shape.stroke {
+            .None => {},
+            .Some(st) => {
+                if !st.paint.is_none() && st.width > 0.0 {
+                    let (st_attr, st_op) = register_paint_def(st.paint, mut defs, mut next_grad_id)
+                    body.push(" stroke=\"${st_attr}\" stroke-width=\"${fmt_f64(st.width)}\"")
+                    match st_op {
+                        .Some(op) => { body.push(" stroke-opacity=\"${fmt_f64(op)}\"") },
+                        .None => {},
+                    }
+                    if st.cap != .Butt {
+                        body.push(" stroke-linecap=\"${st.cap.as_svg()}\"")
+                    }
+                    if st.join != .Miter {
+                        body.push(" stroke-linejoin=\"${st.join.as_svg()}\"")
+                    }
+                    if st.join == .Miter && std.f64.abs(st.miter_limit - 4.0) > 1e-3 {
+                        body.push(" stroke-miterlimit=\"${fmt_f64(st.miter_limit)}\"")
+                    }
+                    if st.dash_array.len() > 0 {
+                        let dlist = ""
+                        let di: u64 = 0
+                        while di < st.dash_array.len() {
+                            if di > 0 { dlist.push(" ") }
+                            dlist.push(fmt_f64(st.dash_array[di]))
+                            di += 1
+                        }
+                        body.push(" stroke-dasharray=\"${dlist}\"")
+                        if std.f64.abs(st.dash_offset) > 1e-6 {
+                            body.push(" stroke-dashoffset=\"${fmt_f64(st.dash_offset)}\"")
+                        }
+                    }
+                }
+            },
+        }
+        if shape.opacity < 0.9999 {
+            body.push(" opacity=\"${fmt_f64(shape.opacity)}\"")
+        }
+        body.push("/>\n")
+        i += 1
+    }
+    if layer_open {
+        body.push("  </g>\n")
+    }
+
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    out.push("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${w}\" height=\"${h}\" viewBox=\"0 0 ${w} ${h}\">\n")
+    if !defs.is_empty() {
+        out.push("  <defs>\n")
+        out.push(defs)
+        out.push("  </defs>\n")
+    }
+    out.push(body)
+    out.push("</svg>\n")
+    out
+}
+
+// --- SVG Subset Importer ---
+
+priv struct XmlAttr {
+    name: str,
+    value: str,
+}
+
+priv fn is_xml_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+priv fn skip_xml_ws(s: str, pos: u64) -> u64 {
+    let i = pos
+    while i < s.len() && is_xml_ws(s.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn xml_push_utf8(mut out: std.bytes.Bytes, cp: u32) -> bool {
+    if cp <= 0x7f {
+        out.push_byte(cp.to_u8())
+        true
+    } else if cp <= 0x7ff {
+        out.push_byte((0xc0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3f)).to_u8())
+        true
+    } else if cp <= 0xffff {
+        if cp >= 0xd800 && cp <= 0xdfff {
+            return false
+        }
+        out.push_byte((0xe0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3f)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3f)).to_u8())
+        true
+    } else if cp <= 0x10ffff {
+        out.push_byte((0xf0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3f)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3f)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3f)).to_u8())
+        true
+    } else {
+        false
+    }
+}
+
+priv fn parse_entity_codepoint(ent: str) -> Option<u32> {
+    if ent.is_empty() || ent.byte(0) != 35 {
+        return .None
+    }
+    if ent.len() >= 3 && (ent.byte(1) == 120 || ent.byte(1) == 88) {
+        let val: u32 = 0
+        let k: u64 = 2
+        while k < ent.len() {
+            let b = ent.byte(k)
+            let d: u32 = if b >= 48 && b <= 57 {
+                (b - 48).to_u32()
+            } else if b >= 65 && b <= 70 {
+                (b - 55).to_u32()
+            } else if b >= 97 && b <= 102 {
+                (b - 87).to_u32()
+            } else {
+                return .None
+            }
+            if val > 0x10ffff / 16 {
+                return .None
+            }
+            val = val * 16 + d
+            k += 1
+        }
+        return if val > 0 && val <= 0x10ffff { .Some(val) } else { .None }
+    }
+    if ent.len() >= 2 {
+        let val: u32 = 0
+        let k: u64 = 1
+        while k < ent.len() {
+            let b = ent.byte(k)
+            if b < 48 || b > 57 {
+                return .None
+            }
+            if val > 0x10ffff / 10 {
+                return .None
+            }
+            val = val * 10 + (b - 48).to_u32()
+            k += 1
+        }
+        return if val > 0 && val <= 0x10ffff { .Some(val) } else { .None }
+    }
+    .None
+}
+
+priv fn xml_unescape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let run_start: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 38 {
+            let semi = i + 1
+            while semi < s.len() && semi - i <= 10 && s.byte(semi) != 59 {
+                semi += 1
+            }
+            if semi < s.len() && s.byte(semi) == 59 {
+                let ent = s[i + 1..semi]
+                let matched = true
+                if ent == "amp" {
+                    if i > run_start { out.push_str(s[run_start..i]) }
+                    out.push_byte(38)
+                } else if ent == "lt" {
+                    if i > run_start { out.push_str(s[run_start..i]) }
+                    out.push_byte(60)
+                } else if ent == "gt" {
+                    if i > run_start { out.push_str(s[run_start..i]) }
+                    out.push_byte(62)
+                } else if ent == "quot" {
+                    if i > run_start { out.push_str(s[run_start..i]) }
+                    out.push_byte(34)
+                } else if ent == "apos" {
+                    if i > run_start { out.push_str(s[run_start..i]) }
+                    out.push_byte(39)
+                } else {
+                    match parse_entity_codepoint(ent) {
+                        .Some(cp) => {
+                            if i > run_start { out.push_str(s[run_start..i]) }
+                            if !xml_push_utf8(mut out, cp) {
+                                out.push_str(s[i..semi + 1])
+                            }
+                        },
+                        .None => { matched = false },
+                    }
+                }
+                if matched {
+                    i = semi + 1
+                    run_start = i
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    if run_start == 0 {
+        return s.clone()
+    }
+    if run_start < s.len() {
+        out.push_str(s[run_start..s.len()])
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn parse_tag_attrs(tag_body: str) -> Vec<XmlAttr> {
+    let attrs = Vec.new<XmlAttr>()
+    let i: u64 = 0
+    while i < tag_body.len() {
+        i = skip_xml_ws(tag_body, i)
+        if i >= tag_body.len() || tag_body.byte(i) == 47 {
+            break
+        }
+        let name_start = i
+        while i < tag_body.len() && !is_xml_ws(tag_body.byte(i)) && tag_body.byte(i) != 61 && tag_body.byte(i) != 47 {
+            i += 1
+        }
+        let name = tag_body[name_start..i].clone()
+        i = skip_xml_ws(tag_body, i)
+        if i >= tag_body.len() || tag_body.byte(i) != 61 {
+            continue
+        }
+        i = skip_xml_ws(tag_body, i + 1)
+        if i >= tag_body.len() {
+            break
+        }
+        let quote = tag_body.byte(i)
+        if quote == 34 || quote == 39 {
+            i += 1
+            let val_start = i
+            while i < tag_body.len() && tag_body.byte(i) != quote {
+                i += 1
+            }
+            let value = xml_unescape(tag_body[val_start..i].clone())
+            if i < tag_body.len() {
+                i += 1
+            }
+            attrs.push(XmlAttr { name: move name, value: move value })
+        }
+    }
+    attrs
+}
+
+priv fn find_attr(attrs: [XmlAttr], key: str) -> Option<str> {
+    let i: u64 = 0
+    while i < attrs.len() {
+        if attrs[i].name == key {
+            return .Some(attrs[i].value.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn parse_f64_attr(attrs: [XmlAttr], key: str, fallback: f64) -> f64 {
+    let s = find_attr(attrs, key) ?? { return fallback }
+    // Strip trailing px if present
+    let trimmed = if s.ends_with("px") && s.len() > 2 {
+        s[0..s.len() - 2].clone()
+    } else {
+        move s
+    }
+    std.num.parse_f64(trimmed) catch {
+        std.Malformed { .. } => fallback,
+    }
+}
+
+priv fn parse_number_list(s: str) -> Vec<f64> {
+    let out = Vec.new<f64>()
+    let i: u64 = 0
+    while i < s.len() {
+        while i < s.len() && (is_xml_ws(s.byte(i)) || s.byte(i) == 44) {
+            i += 1
+        }
+        if i >= s.len() {
+            break
+        }
+        let start = i
+        if s.byte(i) == 43 || s.byte(i) == 45 {
+            i += 1
+        }
+        let has_digits = false
+        while i < s.len() && s.byte(i) >= 48 && s.byte(i) <= 57 {
+            has_digits = true
+            i += 1
+        }
+        if i < s.len() && s.byte(i) == 46 {
+            i += 1
+            while i < s.len() && s.byte(i) >= 48 && s.byte(i) <= 57 {
+                has_digits = true
+                i += 1
+            }
+        }
+        if has_digits && i < s.len() && (s.byte(i) == 101 || s.byte(i) == 69) {
+            let exp_i = i + 1
+            if exp_i < s.len() && (s.byte(exp_i) == 43 || s.byte(exp_i) == 45) {
+                exp_i += 1
+            }
+            let has_exp = false
+            while exp_i < s.len() && s.byte(exp_i) >= 48 && s.byte(exp_i) <= 57 {
+                has_exp = true
+                exp_i += 1
+            }
+            if has_exp {
+                i = exp_i
+            }
+        }
+        if has_digits {
+            match try std.num.parse_f64(s[start..i]) {
+                .Ok(v) => { out.push(v) },
+                .Err(_) => {},
+            }
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn parse_transform_attr(s: str) -> Affine {
+    let res = Affine.identity()
+    let i: u64 = 0
+    while i < s.len() {
+        i = skip_xml_ws(s, i)
+        if i >= s.len() {
+            break
+        }
+        let fn_start = i
+        while i < s.len() && s.byte(i) != 40 && !is_xml_ws(s.byte(i)) {
+            i += 1
+        }
+        let fn_name = s[fn_start..i]
+        while i < s.len() && s.byte(i) != 40 {
+            i += 1
+        }
+        if i >= s.len() {
+            break
+        }
+        i += 1
+        let arg_start = i
+        while i < s.len() && s.byte(i) != 41 {
+            i += 1
+        }
+        let nums = parse_number_list(s[arg_start..i])
+        if i < s.len() {
+            i += 1
+        }
+        if fn_name == "translate" && nums.len() >= 1 {
+            let ty = if nums.len() >= 2 { nums[1] } else { 0.0 }
+            res = res.then(Affine.translate(nums[0], ty))
+        } else if fn_name == "scale" && nums.len() >= 1 {
+            let sy = if nums.len() >= 2 { nums[1] } else { nums[0] }
+            res = res.then(Affine.scale(nums[0], sy))
+        } else if fn_name == "rotate" && nums.len() >= 1 {
+            if nums.len() >= 3 {
+                res = res.then(Affine.rotate_around(nums[0], nums[1], nums[2]))
+            } else {
+                res = res.then(Affine.rotate_deg(nums[0]))
+            }
+        } else if fn_name == "matrix" && nums.len() >= 6 {
+            let m = Affine {
+                a: nums[0],
+                b: nums[1],
+                c: nums[2],
+                d: nums[3],
+                e: nums[4],
+                f: nums[5],
+            }
+            res = res.then(m)
+        }
+    }
+    res
+}
+
+priv fn build_imported_shape(
+    id: str,
+    layer: str,
+    move path: VectorPath,
+    attrs: [XmlAttr],
+) -> ShapeNode {
+    let fill_str = find_attr(attrs, "fill") ?? "#000000"
+    let fill_op = parse_f64_attr(attrs, "fill-opacity", 1.0)
+    let fill: Paint = if fill_str == "none" {
+        .None
+    } else {
+        match Rgba.parse_color(fill_str) {
+            .Some(c) => {
+                let a = std.f64.round(c.a.to_f64() * std.f64.clamp(fill_op, 0.0, 1.0)).to_u8()
+                .Solid(Rgba.new(c.r, c.g, c.b, a))
+            },
+            .None => .Solid(Rgba.black()),
+        }
+    }
+
+    let fill_rule: FillRule = match find_attr(attrs, "fill-rule") {
+        .Some(fr) => if fr == "evenodd" { .EvenOdd } else { .NonZero },
+        .None => .NonZero,
+    }
+
+    let stroke: Option<StrokeStyle> = match find_attr(attrs, "stroke") {
+        .None => .None,
+        .Some(st_str) => {
+            if st_str == "none" {
+                .None
+            } else {
+                let sc = Rgba.parse_color(st_str) ?? Rgba.black()
+                let sop = parse_f64_attr(attrs, "stroke-opacity", 1.0)
+                let sa = std.f64.round(sc.a.to_f64() * std.f64.clamp(sop, 0.0, 1.0)).to_u8()
+                let sw = parse_f64_attr(attrs, "stroke-width", 1.0)
+                let st = StrokeStyle.solid(Rgba.new(sc.r, sc.g, sc.b, sa), sw)
+                match find_attr(attrs, "stroke-linecap") {
+                    .Some(lc) => {
+                        if lc == "round" { st.cap = .Round }
+                        else if lc == "square" { st.cap = .Square }
+                    },
+                    .None => {},
+                }
+                match find_attr(attrs, "stroke-linejoin") {
+                    .Some(lj) => {
+                        if lj == "round" { st.join = .Round }
+                        else if lj == "bevel" { st.join = .Bevel }
+                    },
+                    .None => {},
+                }
+                st.miter_limit = std.f64.max(1.0, parse_f64_attr(attrs, "stroke-miterlimit", st.miter_limit))
+                match find_attr(attrs, "stroke-dasharray") {
+                    .Some(da) => {
+                        if da != "none" {
+                            st.dash_array = parse_number_list(da)
+                        }
+                    },
+                    .None => {},
+                }
+                st.dash_offset = parse_f64_attr(attrs, "stroke-dashoffset", 0.0)
+                .Some(move st)
+            }
+        },
+    }
+
+    let transform = match find_attr(attrs, "transform") {
+        .Some(tr) => parse_transform_attr(tr),
+        .None => Affine.identity(),
+    }
+    let opacity = std.f64.clamp(parse_f64_attr(attrs, "opacity", 1.0), 0.0, 1.0)
+
+    ShapeNode {
+        id: id.clone(),
+        name: id.clone(),
+        layer: layer.clone(),
+        path: move path,
+        transform,
+        fill: move fill,
+        fill_rule,
+        stroke: move stroke,
+        opacity,
+        visible: true,
+    }
+}
+
+/// Import an SVG 1.1 subset (`<svg>`, `<g>`, `<rect>`, `<circle>`, `<ellipse>`, `<line>`, `<polygon>`, `<path d="...">`).
+pub fn import_svg(svg_text: str) -> VectorDoc {
+    let doc = VectorDoc.new("Imported SVG", 320, 200, Rgba.white())
+    let cur_layer = "Layer 1"
+    let layer_stack = Vec.new<str>()
+    let defs_depth: u64 = 0
+    let shape_seq: u64 = 0
+    let i: u64 = 0
+    let n = svg_text.len()
+
+    while i < n {
+        if svg_text.byte(i) != 60 {
+            i += 1
+            continue
+        }
+        // Skip comments <!-- ... -->
+        if i + 3 < n && svg_text[i..i + 4] == "<!--" {
+            i += 4
+            while i + 2 < n && svg_text[i..i + 3] != "-->" {
+                i += 1
+            }
+            i += 3
+            continue
+        }
+        // Handle closing tags (pop layer stack on </g> and exit <defs>)
+        if i + 1 < n && svg_text.byte(i + 1) == 47 {
+            let cname_start = i + 2
+            let cname_end = cname_start
+            while cname_end < n && !is_xml_ws(svg_text.byte(cname_end)) && svg_text.byte(cname_end) != 62 {
+                cname_end += 1
+            }
+            let close_name = svg_text[cname_start..cname_end]
+            if close_name == "defs" && defs_depth > 0 {
+                defs_depth -= 1
+            } else if close_name == "g" && defs_depth == 0 && layer_stack.len() > 0 {
+                cur_layer = layer_stack.pop() catch { std.NotFound { .. } => "Layer 1" }
+            }
+            i = cname_end
+            while i < n && svg_text.byte(i) != 62 {
+                i += 1
+            }
+            i += 1
+            continue
+        }
+        // Skip XML declarations / DOCTYPE
+        if i + 1 < n && (svg_text.byte(i + 1) == 63 || svg_text.byte(i + 1) == 33) {
+            while i < n && svg_text.byte(i) != 62 {
+                i += 1
+            }
+            i += 1
+            continue
+        }
+        let tag_start = i + 1
+        let name_end = tag_start
+        while name_end < n && !is_xml_ws(svg_text.byte(name_end)) && svg_text.byte(name_end) != 62 && svg_text.byte(name_end) != 47 {
+            name_end += 1
+        }
+        let tag_name = svg_text[tag_start..name_end]
+        let tag_end = name_end
+        let in_quote: u8 = 0
+        while tag_end < n {
+            let ch = svg_text.byte(tag_end)
+            if in_quote != 0 {
+                if ch == in_quote {
+                    in_quote = 0
+                }
+            } else if ch == 34 || ch == 39 {
+                in_quote = ch
+            } else if ch == 62 {
+                break
+            }
+            tag_end += 1
+        }
+        let prev_idx = if tag_end > name_end { tag_end - 1 } else { tag_end }
+        let self_closing = tag_end > name_end && svg_text.byte(prev_idx) == 47
+        let attrs = parse_tag_attrs(svg_text[name_end..tag_end])
+        let av = attrs.view_of()
+        i = if tag_end < n { tag_end + 1 } else { n }
+
+        if tag_name == "defs" {
+            if !self_closing {
+                defs_depth += 1
+            }
+            continue
+        }
+        if defs_depth > 0 {
+            continue
+        }
+
+        if tag_name == "svg" {
+            let w = parse_f64_attr(av, "width", 0.0)
+            let h = parse_f64_attr(av, "height", 0.0)
+            if w > 0.0 && h > 0.0 {
+                doc.artboard.width = std.f64.round(w).to_u32()
+                doc.artboard.height = std.f64.round(h).to_u32()
+            } else {
+                match find_attr(av, "viewBox") {
+                    .Some(vb) => {
+                        let nums = parse_number_list(vb)
+                        if nums.len() >= 4 && nums[2] > 0.0 && nums[3] > 0.0 {
+                            doc.artboard.width = std.f64.round(nums[2]).to_u32()
+                            doc.artboard.height = std.f64.round(nums[3]).to_u32()
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        } else if tag_name == "g" {
+            if !self_closing {
+                layer_stack.push(cur_layer.clone())
+                match find_attr(av, "id") {
+                    .Some(gid) => { cur_layer = move gid },
+                    .None => {},
+                }
+            }
+        } else if tag_name == "rect" {
+            let x = parse_f64_attr(av, "x", 0.0)
+            let y = parse_f64_attr(av, "y", 0.0)
+            let w = parse_f64_attr(av, "width", 0.0)
+            let h = parse_f64_attr(av, "height", 0.0)
+            let rx_raw = parse_f64_attr(av, "rx", 0.0)
+            let rx = if rx_raw > 0.0 { rx_raw } else { parse_f64_attr(av, "ry", 0.0) }
+            let id = find_attr(av, "id") ?? "rect-${shape_seq}"
+            shape_seq += 1
+            let path = if rx > 0.0 { VectorPath.rounded_rect(x, y, w, h, rx) } else { VectorPath.rect(x, y, w, h) }
+            doc.add_shape(build_imported_shape(id, cur_layer, move path, av))
+        } else if tag_name == "circle" {
+            let cx = parse_f64_attr(av, "cx", 0.0)
+            let cy = parse_f64_attr(av, "cy", 0.0)
+            let r = parse_f64_attr(av, "r", 0.0)
+            let id = find_attr(av, "id") ?? "circle-${shape_seq}"
+            shape_seq += 1
+            doc.add_shape(build_imported_shape(id, cur_layer, VectorPath.circle(cx, cy, r), av))
+        } else if tag_name == "ellipse" {
+            let cx = parse_f64_attr(av, "cx", 0.0)
+            let cy = parse_f64_attr(av, "cy", 0.0)
+            let rx = parse_f64_attr(av, "rx", 0.0)
+            let ry = parse_f64_attr(av, "ry", 0.0)
+            let id = find_attr(av, "id") ?? "ellipse-${shape_seq}"
+            shape_seq += 1
+            doc.add_shape(build_imported_shape(id, cur_layer, VectorPath.ellipse(cx, cy, rx, ry), av))
+        } else if tag_name == "line" {
+            let x1 = parse_f64_attr(av, "x1", 0.0)
+            let y1 = parse_f64_attr(av, "y1", 0.0)
+            let x2 = parse_f64_attr(av, "x2", 0.0)
+            let y2 = parse_f64_attr(av, "y2", 0.0)
+            let id = find_attr(av, "id") ?? "line-${shape_seq}"
+            shape_seq += 1
+            let shape = build_imported_shape(id, cur_layer, VectorPath.line(x1, y1, x2, y2), av)
+            shape.fill = .None
+            doc.add_shape(move shape)
+        } else if tag_name == "polygon" {
+            let pts_str = find_attr(av, "points") ?? ""
+            let nums = parse_number_list(pts_str)
+            let path = VectorPath.new()
+            let k: u64 = 0
+            while k + 1 < nums.len() {
+                if k == 0 {
+                    path.move_to(nums[k], nums[k + 1])
+                } else {
+                    path.line_to(nums[k], nums[k + 1])
+                }
+                k += 2
+            }
+            if nums.len() >= 4 {
+                path.close()
+            }
+            let id = find_attr(av, "id") ?? "polygon-${shape_seq}"
+            shape_seq += 1
+            doc.add_shape(build_imported_shape(id, cur_layer, move path, av))
+        } else if tag_name == "path" {
+            let d = find_attr(av, "d") ?? ""
+            let id = find_attr(av, "id") ?? "path-${shape_seq}"
+            shape_seq += 1
+            doc.add_shape(build_imported_shape(id, cur_layer, parse_svg_path_d(d), av))
+        }
+    }
+    doc
+}

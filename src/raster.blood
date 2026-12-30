@@ -1,0 +1,825 @@
+namespace vectorcraft_blood
+
+/// 8-bit sRGB + alpha framebuffer.
+pub struct ImageRgba {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<Rgba>,
+}
+
+pub fn ImageRgba.new(width: u32, height: u32, bg: Rgba) -> ImageRgba {
+    let n = width.to_u64() * height.to_u64()
+    ImageRgba {
+        width,
+        height,
+        pixels: Vec.filled<Rgba>(n, bg),
+    }
+}
+
+pub fn ImageRgba.get(img: ImageRgba, x: u32, y: u32) -> Rgba {
+    if img.width == 0 || img.height == 0 {
+        return Rgba.transparent()
+    }
+    let cx = if x >= img.width { img.width - 1 } else { x }
+    let cy = if y >= img.height { img.height - 1 } else { y }
+    img.pixels[cy.to_u64() * img.width.to_u64() + cx.to_u64()]
+}
+
+pub fn ImageRgba.set(mut img: ImageRgba, x: u32, y: u32, c: Rgba) {
+    if x < img.width && y < img.height {
+        img.pixels[y.to_u64() * img.width.to_u64() + x.to_u64()] = c
+    }
+}
+
+pub fn ImageRgba.mean_rgb(img: ImageRgba) -> (f64, f64, f64) {
+    let n = img.pixels.len()
+    if n == 0 {
+        return (0.0, 0.0, 0.0)
+    }
+    let sr = 0.0
+    let sg = 0.0
+    let sb = 0.0
+    let i: u64 = 0
+    while i < n {
+        let p = img.pixels[i]
+        sr += p.r.to_f64()
+        sg += p.g.to_f64()
+        sb += p.b.to_f64()
+        i += 1
+    }
+    let d = n.to_f64()
+    (sr / d, sg / d, sb / d)
+}
+
+/// Source-over alpha compositing in sRGB space (matching SVG `color-interpolation: sRGB`).
+pub fn blend_over(dst: Rgba, src: Rgba, coverage_alpha: f64) -> Rgba {
+    let sa = std.f64.clamp(coverage_alpha, 0.0, 1.0)
+    if sa <= 0.0 {
+        return dst
+    }
+    let da = dst.a.to_f64() / 255.0
+    let out_a = sa + da * (1.0 - sa)
+    if out_a <= 1e-9 {
+        return Rgba.transparent()
+    }
+    let inv = 1.0 / out_a
+    let r = (src.r.to_f64() * sa + dst.r.to_f64() * da * (1.0 - sa)) * inv
+    let g = (src.g.to_f64() * sa + dst.g.to_f64() * da * (1.0 - sa)) * inv
+    let b = (src.b.to_f64() * sa + dst.b.to_f64() * da * (1.0 - sa)) * inv
+    Rgba {
+        r: std.f64.round(std.f64.clamp(r, 0.0, 255.0)).to_u8(),
+        g: std.f64.round(std.f64.clamp(g, 0.0, 255.0)).to_u8(),
+        b: std.f64.round(std.f64.clamp(b, 0.0, 255.0)).to_u8(),
+        a: std.f64.round(std.f64.clamp(out_a * 255.0, 0.0, 255.0)).to_u8(),
+    }
+}
+
+// --- Paint Evaluation ---
+
+priv fn sample_stops(stops: [GradientStop], t: f64) -> Rgba {
+    if stops.len() == 0 {
+        return Rgba.transparent()
+    }
+    let ct = std.f64.clamp(t, 0.0, 1.0)
+    if ct <= stops[0].offset || stops.len() == 1 {
+        return stops[0].color
+    }
+    let last = stops.len() - 1
+    if ct >= stops[last].offset {
+        return stops[last].color
+    }
+    let i: u64 = 0
+    while i + 1 < stops.len() {
+        let s0 = stops[i]
+        let s1 = stops[i + 1]
+        if ct >= s0.offset && ct <= s1.offset {
+            let span = s1.offset - s0.offset
+            let frac = if span <= 1e-9 { 0.0 } else { (ct - s0.offset) / span }
+            return Rgba.lerp(s0.color, s1.color, frac)
+        }
+        i += 1
+    }
+    stops[last].color
+}
+
+pub fn sample_paint(paint: Paint, pt: Point) -> Rgba {
+    match paint {
+        .None => Rgba.transparent(),
+        .Solid(c) => c,
+        .LinearGradient(g) => {
+            let dx = g.x2 - g.x1
+            let dy = g.y2 - g.y1
+            let len_sq = dx * dx + dy * dy
+            let t = if len_sq <= 1e-12 {
+                0.0
+            } else {
+                ((pt.x - g.x1) * dx + (pt.y - g.y1) * dy) / len_sq
+            }
+            sample_stops(g.stops.view_of(), t)
+        },
+        .RadialGradient(g) => {
+            let dx = pt.x - g.cx
+            let dy = pt.y - g.cy
+            let t = if g.r <= 1e-12 {
+                1.0
+            } else {
+                std.f64.sqrt(dx * dx + dy * dy) / g.r
+            }
+            sample_stops(g.stops.view_of(), t)
+        },
+    }
+}
+
+// --- Polyline Dashing & Stroke Expansion ---
+
+priv fn dash_subpath(sub: Subpath, dashes: [f64], dash_offset: f64) -> Vec<Subpath> {
+    let out = Vec.new<Subpath>()
+    if sub.points.len() < 2 {
+        return out
+    }
+    // Build normalized dash cycle (repeat once if odd length, per SVG spec)
+    let cycle = Vec.new<f64>()
+    let cycle_sum = 0.0
+    let i: u64 = 0
+    while i < dashes.len() {
+        let v = if dashes[i] < 0.0 { 0.0 } else { dashes[i] }
+        cycle.push(v)
+        cycle_sum += v
+        i += 1
+    }
+    if cycle_sum <= 1e-6 {
+        let copy = Vec.with_capacity<Point>(sub.points.len())
+        let k: u64 = 0
+        while k < sub.points.len() {
+            copy.push(sub.points[k])
+            k += 1
+        }
+        out.push(Subpath { points: move copy, closed: sub.closed })
+        return out
+    }
+    if (cycle.len() % 2) == 1 {
+        let orig_len = cycle.len()
+        let k: u64 = 0
+        while k < orig_len {
+            let v = cycle[k]
+            cycle.push(v)
+            cycle_sum += v
+            k += 1
+        }
+    }
+
+    // Build point list including closing segment if closed
+    let pts = Vec.with_capacity<Point>(sub.points.len() + 1)
+    let k: u64 = 0
+    while k < sub.points.len() {
+        pts.push(sub.points[k])
+        k += 1
+    }
+    if sub.closed && sub.points.len() >= 2 {
+        pts.push(sub.points[0])
+    }
+
+    // Resolve initial dash phase from dash_offset
+    let off = dash_offset - std.f64.floor(dash_offset / cycle_sum) * cycle_sum
+    let dash_idx: u64 = 0
+    while off >= cycle[dash_idx] && cycle[dash_idx] > 0.0 {
+        off -= cycle[dash_idx]
+        dash_idx = (dash_idx + 1) % cycle.len()
+    }
+    let remain = cycle[dash_idx] - off
+    let drawing = (dash_idx % 2) == 0
+
+    let cur_dash = Vec.new<Point>()
+    if drawing {
+        cur_dash.push(pts[0])
+    }
+
+    let s: u64 = 0
+    while s + 1 < pts.len() {
+        let p0 = pts[s]
+        let p1 = pts[s + 1]
+        let seg_len = Point.dist(p0, p1)
+        if seg_len <= 1e-9 {
+            s += 1
+            continue
+        }
+        let walked: f64 = 0.0
+        while walked + 1e-9 < seg_len {
+            let step = if remain < seg_len - walked { remain } else { seg_len - walked }
+            walked += step
+            let t = walked / seg_len
+            let pt = Point.lerp(p0, p1, t)
+            if drawing {
+                cur_dash.push(pt)
+            }
+            remain -= step
+            if remain <= 1e-9 {
+                if drawing && cur_dash.len() >= 2 {
+                    out.push(Subpath { points: move cur_dash, closed: false })
+                    cur_dash = Vec.new<Point>()
+                }
+                dash_idx = (dash_idx + 1) % cycle.len()
+                remain = cycle[dash_idx]
+                drawing = (dash_idx % 2) == 0
+                if drawing {
+                    cur_dash.push(pt)
+                }
+            }
+        }
+        s += 1
+    }
+    if drawing && cur_dash.len() >= 2 {
+        out.push(Subpath { points: move cur_dash, closed: false })
+    }
+    out
+}
+
+priv fn make_disk_subpath(cx: f64, cy: f64, radius: f64, segments: u32) -> Subpath {
+    let n = if segments < 8 { 8 } else { segments }
+    let pts = Vec.with_capacity<Point>(n.to_u64())
+    let step = 2.0 * 3.141592653589793 / n.to_f64()
+    let i: u32 = 0
+    while i < n {
+        let ang = step * i.to_f64()
+        pts.push(Point.new(cx + radius * std.f64.cos(ang), cy + radius * std.f64.sin(ang)))
+        i += 1
+    }
+    Subpath { points: move pts, closed: true }
+}
+
+priv fn add_segment_quad(
+    mut out: Vec<Subpath>,
+    p0: Point,
+    p1: Point,
+    half_w: f64,
+    extend_start: f64,
+    extend_end: f64,
+) {
+    let dx = p1.x - p0.x
+    let dy = p1.y - p0.y
+    let len = std.f64.sqrt(dx * dx + dy * dy)
+    if len <= 1e-9 {
+        return
+    }
+    let tx = dx / len
+    let ty = dy / len
+    let nx = -ty * half_w
+    let ny = tx * half_w
+    let s0 = Point.new(p0.x - tx * extend_start, p0.y - ty * extend_start)
+    let s1 = Point.new(p1.x + tx * extend_end, p1.y + ty * extend_end)
+    let pts = Vec.with_capacity<Point>(4)
+    pts.push(Point.new(s0.x + nx, s0.y + ny))
+    pts.push(Point.new(s1.x + nx, s1.y + ny))
+    pts.push(Point.new(s1.x - nx, s1.y - ny))
+    pts.push(Point.new(s0.x - nx, s0.y - ny))
+    out.push(Subpath { points: move pts, closed: true })
+}
+
+priv fn add_join_polygon(
+    mut out: Vec<Subpath>,
+    prev_p: Point,
+    curr_p: Point,
+    next_p: Point,
+    half_w: f64,
+    join: LineJoin,
+    miter_limit: f64,
+) {
+    let d1x = curr_p.x - prev_p.x
+    let d1y = curr_p.y - prev_p.y
+    let l1 = std.f64.sqrt(d1x * d1x + d1y * d1y)
+    let d2x = next_p.x - curr_p.x
+    let d2y = next_p.y - curr_p.y
+    let l2 = std.f64.sqrt(d2x * d2x + d2y * d2y)
+    if l1 <= 1e-9 || l2 <= 1e-9 {
+        return
+    }
+    let t1x = d1x / l1
+    let t1y = d1y / l1
+    let t2x = d2x / l2
+    let t2y = d2y / l2
+
+    // Cross product determines outer side of turn
+    let cross = t1x * t2y - t1y * t2x
+    if std.f64.abs(cross) < 1e-6 {
+        return
+    }
+    match join {
+        .Round => {
+            out.push(make_disk_subpath(curr_p.x, curr_p.y, half_w, 16))
+        },
+        .Bevel => {
+            let sign = if cross > 0.0 { -1.0 } else { 1.0 }
+            let n1x = -t1y * sign * half_w
+            let n1y = t1x * sign * half_w
+            let n2x = -t2y * sign * half_w
+            let n2y = t2x * sign * half_w
+            let pts = Vec.with_capacity<Point>(3)
+            pts.push(curr_p)
+            pts.push(Point.new(curr_p.x + n1x, curr_p.y + n1y))
+            pts.push(Point.new(curr_p.x + n2x, curr_p.y + n2y))
+            out.push(Subpath { points: move pts, closed: true })
+        },
+        .Miter => {
+            let sign = if cross > 0.0 { -1.0 } else { 1.0 }
+            let n1x = -t1y * sign
+            let n1y = t1x * sign
+            let n2x = -t2y * sign
+            let n2y = t2x * sign
+            let p1 = Point.new(curr_p.x + n1x * half_w, curr_p.y + n1y * half_w)
+            let p2 = Point.new(curr_p.x + n2x * half_w, curr_p.y + n2y * half_w)
+            // Intersect lines p1 + u*t1 and p2 + v*t2
+            let denom = t1x * t2y - t1y * t2x
+            let use_miter = false
+            let miter_pt = curr_p
+            if std.f64.abs(denom) > 1e-6 {
+                let u = ((p2.x - p1.x) * t2y - (p2.y - p1.y) * t2x) / denom
+                let mx = p1.x + u * t1x
+                let my = p1.y + u * t1y
+                let dist = Point.dist(curr_p, Point.new(mx, my))
+                if dist <= miter_limit * half_w {
+                    miter_pt = Point.new(mx, my)
+                    use_miter = true
+                }
+            }
+            if use_miter {
+                let pts = Vec.with_capacity<Point>(4)
+                pts.push(curr_p)
+                pts.push(p1)
+                pts.push(miter_pt)
+                pts.push(p2)
+                out.push(Subpath { points: move pts, closed: true })
+            } else {
+                // Fall back to bevel when miter limit is exceeded
+                let pts = Vec.with_capacity<Point>(3)
+                pts.push(curr_p)
+                pts.push(p1)
+                pts.push(p2)
+                out.push(Subpath { points: move pts, closed: true })
+            }
+        },
+    }
+}
+
+/// Expand flattened polyline subpaths into closed stroke contours (in local space).
+pub fn expand_stroke_subpaths(subs: [Subpath], style: StrokeStyle) -> Vec<Subpath> {
+    let out = Vec.new<Subpath>()
+    if style.width <= 0.0 {
+        return out
+    }
+    let half_w = style.width * 0.5
+
+    // Apply dashing if configured
+    let work = Vec.new<Subpath>()
+    let s: u64 = 0
+    while s < subs.len() {
+        if style.dash_array.len() > 0 {
+            let dashed = dash_subpath(subs[s], style.dash_array.view_of(), style.dash_offset)
+            for sub_d in move dashed {
+                work.push(move sub_d)
+            }
+        } else {
+            let copy = Vec.with_capacity<Point>(subs[s].points.len())
+            let k: u64 = 0
+            while k < subs[s].points.len() {
+                copy.push(subs[s].points[k])
+                k += 1
+            }
+            work.push(Subpath { points: move copy, closed: subs[s].closed })
+        }
+        s += 1
+    }
+
+    let w_idx: u64 = 0
+    while w_idx < work.len() {
+        let sub = work[w_idx]
+        let n = sub.points.len()
+        if n < 2 {
+            w_idx += 1
+            continue
+        }
+        let seg_count = if sub.closed { n } else { n - 1 }
+        let i: u64 = 0
+        while i < seg_count {
+            let p0 = sub.points[i]
+            let p1 = sub.points[(i + 1) % n]
+            let is_start = !sub.closed && i == 0
+            let is_end = !sub.closed && i + 1 == seg_count
+            let ext_s = if is_start && style.cap == .Square { half_w } else { 0.0 }
+            let ext_e = if is_end && style.cap == .Square { half_w } else { 0.0 }
+            add_segment_quad(mut out, p0, p1, half_w, ext_s, ext_e)
+            i += 1
+        }
+        // Round caps on open subpaths
+        if !sub.closed && style.cap == .Round {
+            out.push(make_disk_subpath(sub.points[0].x, sub.points[0].y, half_w, 16))
+            out.push(make_disk_subpath(sub.points[n - 1].x, sub.points[n - 1].y, half_w, 16))
+        }
+        // Joins at interior vertices (and all vertices of closed subpaths)
+        if sub.closed {
+            let j: u64 = 0
+            while j < n {
+                let prev_p = sub.points[(j + n - 1) % n]
+                let curr_p = sub.points[j]
+                let next_p = sub.points[(j + 1) % n]
+                add_join_polygon(mut out, prev_p, curr_p, next_p, half_w, style.join, style.miter_limit)
+                j += 1
+            }
+        } else {
+            let j: u64 = 1
+            while j + 1 < n {
+                add_join_polygon(
+                    mut out,
+                    sub.points[j - 1],
+                    sub.points[j],
+                    sub.points[j + 1],
+                    half_w,
+                    style.join,
+                    style.miter_limit,
+                )
+                j += 1
+            }
+        }
+        w_idx += 1
+    }
+    out
+}
+
+// --- 4x4 Supersampled Scanline Rasterizer ---
+
+@derive(Copy)
+priv struct ScanEdge {
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    dir: i32,
+}
+
+@derive(Copy)
+priv struct ScanHit {
+    x: f64,
+    dir: i32,
+}
+
+priv fn transform_subpaths(subs: [Subpath], m: Affine) -> Vec<Subpath> {
+    let out = Vec.with_capacity<Subpath>(subs.len())
+    let i: u64 = 0
+    while i < subs.len() {
+        let pts = Vec.with_capacity<Point>(subs[i].points.len())
+        let j: u64 = 0
+        while j < subs[i].points.len() {
+            pts.push(m.apply(subs[i].points[j]))
+            j += 1
+        }
+        out.push(Subpath { points: move pts, closed: subs[i].closed })
+        i += 1
+    }
+    out
+}
+
+priv fn rasterize_subpaths(
+    mut img: ImageRgba,
+    world_subs: [Subpath],
+    paint: Paint,
+    inv_transform: Affine,
+    fill_rule: FillRule,
+    opacity: f64,
+) {
+    if paint.is_none() || opacity <= 0.0 || img.width == 0 || img.height == 0 {
+        return
+    }
+    let edges = Vec.new<ScanEdge>()
+    let has_box = false
+    let min_x = 0.0
+    let max_x = 0.0
+    let min_y = 0.0
+    let max_y = 0.0
+
+    let s: u64 = 0
+    while s < world_subs.len() {
+        let pts = world_subs[s].points.view_of()
+        let n = pts.len()
+        if n >= 2 {
+            let i: u64 = 0
+            while i < n {
+                let a = pts[i]
+                let b = pts[(i + 1) % n]
+                if !has_box {
+                    min_x = a.x
+                    max_x = a.x
+                    min_y = a.y
+                    max_y = a.y
+                    has_box = true
+                } else {
+                    if a.x < min_x { min_x = a.x }
+                    if a.x > max_x { max_x = a.x }
+                    if a.y < min_y { min_y = a.y }
+                    if a.y > max_y { max_y = a.y }
+                }
+                if std.f64.abs(a.y - b.y) > 1e-9 {
+                    if a.y < b.y {
+                        edges.push(ScanEdge { x0: a.x, y0: a.y, x1: b.x, y1: b.y, dir: 1 })
+                    } else {
+                        edges.push(ScanEdge { x0: b.x, y0: b.y, x1: a.x, y1: a.y, dir: -1 })
+                    }
+                }
+                i += 1
+            }
+        }
+        s += 1
+    }
+
+    if !has_box || edges.len() == 0 {
+        return
+    }
+
+    let w_f = img.width.to_f64()
+    let h_f = img.height.to_f64()
+    let x_start_f = std.f64.clamp(std.f64.floor(min_x), 0.0, w_f)
+    let x_end_f = std.f64.clamp(std.f64.ceil(max_x), 0.0, w_f)
+    let y_start_f = std.f64.clamp(std.f64.floor(min_y), 0.0, h_f)
+    let y_end_f = std.f64.clamp(std.f64.ceil(max_y), 0.0, h_f)
+
+    let min_px = x_start_f.to_u32()
+    let max_px = x_end_f.to_u32()
+    let min_py = y_start_f.to_u32()
+    let max_py = y_end_f.to_u32()
+    if min_px >= max_px || min_py >= max_py {
+        return
+    }
+
+    let span_w = (max_px - min_px).to_u64()
+    let row_cov = Vec.filled<u8>(span_w, 0)
+    let hits = Vec.new<ScanHit>()
+
+    let py = min_py
+    while py < max_py {
+        // Clear coverage buffer for this pixel row
+        let c: u64 = 0
+        while c < span_w {
+            row_cov[c] = 0
+            c += 1
+        }
+
+        // 4 vertical subpixel scanlines per pixel row
+        let sy: u32 = 0
+        while sy < 4 {
+            let y = py.to_f64() + (sy.to_f64() + 0.5) * 0.25
+            hits.clear()
+            let e_idx: u64 = 0
+            while e_idx < edges.len() {
+                let e = edges[e_idx]
+                if e.y0 <= y && y < e.y1 {
+                    let ix = e.x0 + (y - e.y0) * (e.x1 - e.x0) / (e.y1 - e.y0)
+                    hits.push(ScanHit { x: ix, dir: e.dir })
+                }
+                e_idx += 1
+            }
+
+            // Insertion sort hits by x
+            let hi: u64 = 1
+            while hi < hits.len() {
+                let key = hits[hi]
+                let hj = hi
+                while hj > 0 && hits[hj - 1].x > key.x {
+                    hits[hj] = hits[hj - 1]
+                    hj -= 1
+                }
+                hits[hj] = key
+                hi += 1
+            }
+
+            let winding: i32 = 0
+            let k: u64 = 0
+            while k + 1 < hits.len() {
+                winding += hits[k].dir
+                let inside = match fill_rule {
+                    .NonZero => winding != 0,
+                    .EvenOdd => (winding & 1) != 0,
+                }
+                if inside {
+                    let xa = hits[k].x
+                    let xb = hits[k + 1].x
+                    if xb > xa {
+                        // Subpixel columns at x = px + (sx + 0.5) * 0.25 => sub_idx = floor(4*x - 0.5)
+                        let sub_min = std.f64.ceil(xa * 4.0 - 0.5)
+                        let sub_max = std.f64.floor(xb * 4.0 - 0.5)
+                        let lo_bound = (min_px * 4).to_f64()
+                        let hi_bound = (max_px * 4).to_f64() - 1.0
+                        let s0_f = if sub_min < lo_bound { lo_bound } else { sub_min }
+                        let s1_f = if sub_max > hi_bound { hi_bound } else { sub_max }
+                        if s0_f <= s1_f {
+                            let s0 = s0_f.to_u32()
+                            let s1 = s1_f.to_u32()
+                            let sx_abs = s0
+                            while sx_abs <= s1 {
+                                let px_idx = ((sx_abs / 4) - min_px).to_u64()
+                                row_cov[px_idx] += 1
+                                sx_abs += 1
+                            }
+                        }
+                    }
+                }
+                k += 1
+            }
+            sy += 1
+        }
+
+        // Composite covered pixels for row py
+        let col: u64 = 0
+        while col < span_w {
+            let cov = row_cov[col]
+            if cov > 0 {
+                let px = min_px + col.to_u32()
+                let local_pt = inv_transform.apply(Point.new(px.to_f64() + 0.5, py.to_f64() + 0.5))
+                let src = sample_paint(paint, local_pt)
+                let eff_a = (cov.to_f64() / 16.0) * src.alpha_f64() * opacity
+                let dst = img.get(px, py)
+                img.set(px, py, blend_over(dst, src, eff_a))
+            }
+            col += 1
+        }
+        py += 1
+    }
+}
+
+/// Render an entire `VectorDoc` to an antialiased `ImageRgba`.
+pub fn render_doc(doc: VectorDoc) -> ImageRgba {
+    let img = ImageRgba.new(doc.artboard.width, doc.artboard.height, doc.artboard.background)
+    let i: u64 = 0
+    while i < doc.shapes.len() {
+        let shape = doc.shapes[i]
+        if !shape.visible || shape.opacity <= 0.0 {
+            i += 1
+            continue
+        }
+        let inv = shape.transform.invert() ?? Affine.identity()
+        let local_subs = shape.path.flatten(0.25)
+
+        // 1. Fill
+        if !shape.fill.is_none() {
+            let world_subs = transform_subpaths(local_subs.view_of(), shape.transform)
+            rasterize_subpaths(
+                mut img,
+                world_subs.view_of(),
+                shape.fill,
+                inv,
+                shape.fill_rule,
+                shape.opacity,
+            )
+        }
+
+        // 2. Stroke (expanded in local space, then transformed to world space, filled with NonZero)
+        match shape.stroke {
+            .None => {},
+            .Some(st) => {
+                if !st.paint.is_none() && st.width > 0.0 {
+                    let stroke_local = expand_stroke_subpaths(local_subs.view_of(), st)
+                    let stroke_world = transform_subpaths(stroke_local.view_of(), shape.transform)
+                    rasterize_subpaths(
+                        mut img,
+                        stroke_world.view_of(),
+                        st.paint,
+                        inv,
+                        .NonZero,
+                        shape.opacity,
+                    )
+                }
+            },
+        }
+        i += 1
+    }
+    img
+}
+
+// --- Pure-Blood PPM & PNG Encoders ---
+
+/// Encode an `ImageRgba` as a binary PPM (P6) byte vector (RGB channels).
+pub fn encode_ppm(img: ImageRgba) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32 + img.width.to_u64() * img.height.to_u64() * 3)
+    out.push_str("P6\n${img.width} ${img.height}\n255\n")
+    let i: u64 = 0
+    let n = img.pixels.len()
+    while i < n {
+        let p = img.pixels[i]
+        out.push_byte(p.r)
+        out.push_byte(p.g)
+        out.push_byte(p.b)
+        i += 1
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn crc32_ieee(data: [u8]) -> u32 {
+    let crc: u32 = 0xFFFFFFFF
+    let i: u64 = 0
+    while i < data.len() {
+        crc = crc ^ data[i].to_u32()
+        let b: u32 = 0
+        while b < 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB88320
+            } else {
+                crc = crc >> 1
+            }
+            b += 1
+        }
+        i += 1
+    }
+    crc ^ 0xFFFFFFFF
+}
+
+priv fn adler32(data: [u8]) -> u32 {
+    let s1: u32 = 1
+    let s2: u32 = 0
+    let i: u64 = 0
+    while i < data.len() {
+        s1 = (s1 + data[i].to_u32()) % 65521
+        s2 = (s2 + s1) % 65521
+        i += 1
+    }
+    (s2 << 16) | s1
+}
+
+priv fn push_png_chunk(mut out: std.bytes.Bytes, chunk_type: str, payload: [u8]) {
+    out.push_u32_be(payload.len().to_u32())
+    let crc_buf = std.bytes.Bytes.with_capacity(4 + payload.len())
+    crc_buf.push_str(chunk_type)
+    crc_buf.push_bytes(payload)
+    let crc = crc32_ieee(crc_buf.view_of())
+    out.push_str(chunk_type)
+    out.push_bytes(payload)
+    out.push_u32_be(crc)
+}
+
+/// Encode an `ImageRgba` as a valid pure-Blood RGB PNG (8-bit, stored-deflate zlib blocks, zero FFI).
+pub fn encode_png(img: ImageRgba) -> Vec<u8> {
+    let row_bytes = 1 + img.width.to_u64() * 3
+    let raw = std.bytes.Bytes.with_capacity(row_bytes * img.height.to_u64())
+    let y: u32 = 0
+    while y < img.height {
+        raw.push_byte(0)
+        let row_off = y.to_u64() * img.width.to_u64()
+        let x: u32 = 0
+        while x < img.width {
+            let p = img.pixels[row_off + x.to_u64()]
+            raw.push_byte(p.r)
+            raw.push_byte(p.g)
+            raw.push_byte(p.b)
+            x += 1
+        }
+        y += 1
+    }
+
+    let raw_view = raw.view_of()
+    let z = std.bytes.Bytes.with_capacity(raw_view.len() + 64)
+    z.push_byte(0x78)
+    z.push_byte(0x01)
+    let pos: u64 = 0
+    let total = raw_view.len()
+    if total == 0 {
+        z.push_byte(1)
+        z.push_u16_le(0)
+        z.push_u16_le(0xFFFF)
+    } else {
+        while pos < total {
+            let remain = total - pos
+            let chunk_len = if remain > 65535 { 65535 } else { remain }
+            let is_final: u8 = if pos + chunk_len >= total { 1 } else { 0 }
+            z.push_byte(is_final)
+            let len16 = chunk_len.to_u16()
+            z.push_u16_le(len16)
+            z.push_u16_le(len16 ^ 0xFFFF)
+            z.push_bytes(raw_view[pos..pos + chunk_len])
+            pos += chunk_len
+        }
+    }
+    z.push_u32_be(adler32(raw_view))
+
+    let out = std.bytes.Bytes.with_capacity(z.len() + 128)
+    out.push_byte(137)
+    out.push_byte(80)
+    out.push_byte(78)
+    out.push_byte(71)
+    out.push_byte(13)
+    out.push_byte(10)
+    out.push_byte(26)
+    out.push_byte(10)
+
+    let ihdr = std.bytes.Bytes.with_capacity(13)
+    ihdr.push_u32_be(img.width)
+    ihdr.push_u32_be(img.height)
+    ihdr.push_byte(8)
+    ihdr.push_byte(2)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    push_png_chunk(mut out, "IHDR", ihdr.view_of())
+
+    push_png_chunk(mut out, "IDAT", z.view_of())
+
+    let empty = std.bytes.Bytes.new()
+    push_png_chunk(mut out, "IEND", empty.view_of())
+
+    std.bytes.Bytes.into_vec(move out)
+}

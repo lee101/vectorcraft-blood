@@ -1,0 +1,760 @@
+namespace vectorcraft_blood
+
+/// 2D point in artboard or local coordinate space.
+@derive(Copy, std.Eq, std.Json)
+pub struct Point {
+    pub x: f64,
+    pub y: f64,
+}
+
+pub fn Point.new(x: f64, y: f64) -> Point {
+    Point { x, y }
+}
+
+pub fn Point.zero() -> Point {
+    Point { x: 0.0, y: 0.0 }
+}
+
+pub fn Point.add(a: Point, b: Point) -> Point {
+    Point { x: a.x + b.x, y: a.y + b.y }
+}
+
+pub fn Point.sub(a: Point, b: Point) -> Point {
+    Point { x: a.x - b.x, y: a.y - b.y }
+}
+
+pub fn Point.scale(p: Point, s: f64) -> Point {
+    Point { x: p.x * s, y: p.y * s }
+}
+
+pub fn Point.lerp(a: Point, b: Point, t: f64) -> Point {
+    Point {
+        x: a.x + (b.x - a.x) * t,
+        y: a.y + (b.y - a.y) * t,
+    }
+}
+
+pub fn Point.dist(a: Point, b: Point) -> f64 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    std.f64.sqrt(dx * dx + dy * dy)
+}
+
+/// Axis-aligned bounding rectangle.
+@derive(Copy, std.Eq, std.Json)
+pub struct Rect {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+pub fn Rect.new(x: f64, y: f64, w: f64, h: f64) -> Rect {
+    Rect { x, y, w, h }
+}
+
+pub fn Rect.empty() -> Rect {
+    Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+}
+
+pub fn Rect.right(r: Rect) -> f64 {
+    r.x + r.w
+}
+
+pub fn Rect.bottom(r: Rect) -> f64 {
+    r.y + r.h
+}
+
+pub fn Rect.center_x(r: Rect) -> f64 {
+    r.x + r.w * 0.5
+}
+
+pub fn Rect.center_y(r: Rect) -> f64 {
+    r.y + r.h * 0.5
+}
+
+pub fn Rect.union(a: Rect, b: Rect) -> Rect {
+    if a.w <= 0.0 && a.h <= 0.0 {
+        return b
+    }
+    if b.w <= 0.0 && b.h <= 0.0 {
+        return a
+    }
+    let min_x = if a.x < b.x { a.x } else { b.x }
+    let min_y = if a.y < b.y { a.y } else { b.y }
+    let max_x = if a.right() > b.right() { a.right() } else { b.right() }
+    let max_y = if a.bottom() > b.bottom() { a.bottom() } else { b.bottom() }
+    Rect {
+        x: min_x,
+        y: min_y,
+        w: max_x - min_x,
+        h: max_y - min_y,
+    }
+}
+
+/// 2D affine transform matrix matching SVG `matrix(a b c d e f)`:
+/// x' = a*x + c*y + e
+/// y' = b*x + d*y + f
+@derive(Copy, std.Eq, std.Json)
+pub struct Affine {
+    pub a: f64,
+    pub b: f64,
+    pub c: f64,
+    pub d: f64,
+    pub e: f64,
+    pub f: f64,
+}
+
+pub fn Affine.identity() -> Affine {
+    Affine { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 }
+}
+
+pub fn Affine.translate(tx: f64, ty: f64) -> Affine {
+    Affine { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: tx, f: ty }
+}
+
+pub fn Affine.scale(sx: f64, sy: f64) -> Affine {
+    Affine { a: sx, b: 0.0, c: 0.0, d: sy, e: 0.0, f: 0.0 }
+}
+
+pub fn Affine.rotate(rad: f64) -> Affine {
+    let cs = std.f64.cos(rad)
+    let sn = std.f64.sin(rad)
+    Affine { a: cs, b: sn, c: -sn, d: cs, e: 0.0, f: 0.0 }
+}
+
+pub fn Affine.rotate_deg(deg: f64) -> Affine {
+    Affine.rotate(deg * 3.141592653589793 / 180.0)
+}
+
+pub fn Affine.rotate_around(deg: f64, cx: f64, cy: f64) -> Affine {
+    Affine.translate(cx, cy).then(Affine.rotate_deg(deg)).then(Affine.translate(-cx, -cy))
+}
+
+/// Compose `a * b` (apply `b` first, then `a`).
+pub fn Affine.then(a: Affine, b: Affine) -> Affine {
+    Affine {
+        a: a.a * b.a + a.c * b.b,
+        b: a.b * b.a + a.d * b.b,
+        c: a.a * b.c + a.c * b.d,
+        d: a.b * b.c + a.d * b.d,
+        e: a.a * b.e + a.c * b.f + a.e,
+        f: a.b * b.e + a.d * b.f + a.f,
+    }
+}
+
+pub fn Affine.apply(m: Affine, p: Point) -> Point {
+    Point {
+        x: m.a * p.x + m.c * p.y + m.e,
+        y: m.b * p.x + m.d * p.y + m.f,
+    }
+}
+
+pub fn Affine.determinant(m: Affine) -> f64 {
+    m.a * m.d - m.b * m.c
+}
+
+pub fn Affine.invert(m: Affine) -> Option<Affine> {
+    let det = m.determinant()
+    if std.f64.abs(det) < 1e-12 {
+        return .None
+    }
+    let inv = 1.0 / det
+    .Some(Affine {
+        a: m.d * inv,
+        b: -m.b * inv,
+        c: -m.c * inv,
+        d: m.a * inv,
+        e: (m.c * m.f - m.d * m.e) * inv,
+        f: (m.b * m.e - m.a * m.f) * inv,
+    })
+}
+
+pub fn Affine.is_identity(m: Affine) -> bool {
+    std.f64.abs(m.a - 1.0) < 1e-9
+        && std.f64.abs(m.b) < 1e-9
+        && std.f64.abs(m.c) < 1e-9
+        && std.f64.abs(m.d - 1.0) < 1e-9
+        && std.f64.abs(m.e) < 1e-9
+        && std.f64.abs(m.f) < 1e-9
+}
+
+/// Path drawing command in absolute coordinates.
+@derive(Copy, std.Eq, std.Json)
+pub enum PathCmd {
+    MoveTo(Point),
+    LineTo(Point),
+    QuadTo(Point, Point),
+    CubicTo(Point, Point, Point),
+    Close,
+}
+
+/// Flattened polyline contour produced by De Casteljau subdivision.
+pub struct Subpath {
+    pub points: Vec<Point>,
+    pub closed: bool,
+}
+
+pub fn Subpath.new(closed: bool) -> Subpath {
+    Subpath {
+        points: Vec.new<Point>(),
+        closed,
+    }
+}
+
+/// Vector path composed of absolute path commands.
+@derive(std.Eq, std.Json)
+pub struct VectorPath {
+    pub commands: Vec<PathCmd>,
+}
+
+pub fn VectorPath.new() -> VectorPath {
+    VectorPath { commands: Vec.new<PathCmd>() }
+}
+
+pub fn VectorPath.clone_path(p: VectorPath) -> VectorPath {
+    let out = Vec.with_capacity<PathCmd>(p.commands.len())
+    let i: u64 = 0
+    while i < p.commands.len() {
+        out.push(p.commands[i])
+        i += 1
+    }
+    VectorPath { commands: move out }
+}
+
+pub fn VectorPath.move_to(mut p: VectorPath, x: f64, y: f64) {
+    p.commands.push(.MoveTo(Point.new(x, y)))
+}
+
+pub fn VectorPath.line_to(mut p: VectorPath, x: f64, y: f64) {
+    p.commands.push(.LineTo(Point.new(x, y)))
+}
+
+pub fn VectorPath.quad_to(mut p: VectorPath, cx: f64, cy: f64, x: f64, y: f64) {
+    p.commands.push(.QuadTo(Point.new(cx, cy), Point.new(x, y)))
+}
+
+pub fn VectorPath.cubic_to(
+    mut p: VectorPath,
+    c1x: f64,
+    c1y: f64,
+    c2x: f64,
+    c2y: f64,
+    x: f64,
+    y: f64,
+) {
+    p.commands.push(.CubicTo(Point.new(c1x, c1y), Point.new(c2x, c2y), Point.new(x, y)))
+}
+
+pub fn VectorPath.close(mut p: VectorPath) {
+    p.commands.push(.Close)
+}
+
+pub fn VectorPath.transform(p: VectorPath, m: Affine) -> VectorPath {
+    let out = Vec.with_capacity<PathCmd>(p.commands.len())
+    let i: u64 = 0
+    while i < p.commands.len() {
+        let cmd = match p.commands[i] {
+            .MoveTo(pt) => PathCmd.MoveTo(m.apply(pt)),
+            .LineTo(pt) => PathCmd.LineTo(m.apply(pt)),
+            .QuadTo(c, pt) => PathCmd.QuadTo(m.apply(c), m.apply(pt)),
+            .CubicTo(c1, c2, pt) => PathCmd.CubicTo(m.apply(c1), m.apply(c2), m.apply(pt)),
+            .Close => PathCmd.Close,
+        }
+        out.push(cmd)
+        i += 1
+    }
+    VectorPath { commands: move out }
+}
+
+priv fn point_line_dist_sq(p: Point, a: Point, b: Point) -> f64 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len_sq = dx * dx + dy * dy
+    if len_sq < 1e-12 {
+        let ex = p.x - a.x
+        let ey = p.y - a.y
+        return ex * ex + ey * ey
+    }
+    let cross = (p.x - a.x) * dy - (p.y - a.y) * dx
+    (cross * cross) / len_sq
+}
+
+priv fn flatten_quad_rec(
+    p0: Point,
+    p1: Point,
+    p2: Point,
+    tol_sq: f64,
+    depth: u32,
+    mut out: Vec<Point>,
+) {
+    if depth >= 10 || point_line_dist_sq(p1, p0, p2) <= tol_sq {
+        out.push(p2)
+        return
+    }
+    let q0 = Point.lerp(p0, p1, 0.5)
+    let q1 = Point.lerp(p1, p2, 0.5)
+    let mid = Point.lerp(q0, q1, 0.5)
+    flatten_quad_rec(p0, q0, mid, tol_sq, depth + 1, mut out)
+    flatten_quad_rec(mid, q1, p2, tol_sq, depth + 1, mut out)
+}
+
+priv fn flatten_cubic_rec(
+    p0: Point,
+    p1: Point,
+    p2: Point,
+    p3: Point,
+    tol_sq: f64,
+    depth: u32,
+    mut out: Vec<Point>,
+) {
+    let d1 = point_line_dist_sq(p1, p0, p3)
+    let d2 = point_line_dist_sq(p2, p0, p3)
+    let max_d = if d1 > d2 { d1 } else { d2 }
+    if depth >= 10 || max_d <= tol_sq {
+        out.push(p3)
+        return
+    }
+    let q0 = Point.lerp(p0, p1, 0.5)
+    let q1 = Point.lerp(p1, p2, 0.5)
+    let q2 = Point.lerp(p2, p3, 0.5)
+    let r0 = Point.lerp(q0, q1, 0.5)
+    let r1 = Point.lerp(q1, q2, 0.5)
+    let mid = Point.lerp(r0, r1, 0.5)
+    flatten_cubic_rec(p0, q0, r0, mid, tol_sq, depth + 1, mut out)
+    flatten_cubic_rec(mid, r1, q2, p3, tol_sq, depth + 1, mut out)
+}
+
+/// Flatten all curves using recursive De Casteljau subdivision into polyline subpaths.
+pub fn VectorPath.flatten(p: VectorPath, tolerance: f64) -> Vec<Subpath> {
+    let tol = if tolerance < 0.01 { 0.01 } else { tolerance }
+    let tol_sq = tol * tol
+    let subpaths = Vec.new<Subpath>()
+    let cur_pts = Vec.new<Point>()
+    let has_cur = false
+    let cur = Point.zero()
+    let start = Point.zero()
+
+    let i: u64 = 0
+    while i < p.commands.len() {
+        match p.commands[i] {
+            .MoveTo(pt) => {
+                if has_cur && cur_pts.len() > 0 {
+                    subpaths.push(Subpath { points: move cur_pts, closed: false })
+                    cur_pts = Vec.new<Point>()
+                }
+                cur_pts.push(pt)
+                cur = pt
+                start = pt
+                has_cur = true
+            },
+            .LineTo(pt) => {
+                if !has_cur {
+                    cur_pts.push(pt)
+                    start = pt
+                    has_cur = true
+                } else {
+                    cur_pts.push(pt)
+                }
+                cur = pt
+            },
+            .QuadTo(c, pt) => {
+                if !has_cur {
+                    cur_pts.push(cur)
+                    start = cur
+                    has_cur = true
+                }
+                flatten_quad_rec(cur, c, pt, tol_sq, 0, mut cur_pts)
+                cur = pt
+            },
+            .CubicTo(c1, c2, pt) => {
+                if !has_cur {
+                    cur_pts.push(cur)
+                    start = cur
+                    has_cur = true
+                }
+                flatten_cubic_rec(cur, c1, c2, pt, tol_sq, 0, mut cur_pts)
+                cur = pt
+            },
+            .Close => {
+                if has_cur && cur_pts.len() > 0 {
+                    subpaths.push(Subpath { points: move cur_pts, closed: true })
+                    cur_pts = Vec.new<Point>()
+                    has_cur = false
+                    cur = start
+                }
+            },
+        }
+        i += 1
+    }
+    if has_cur && cur_pts.len() > 0 {
+        subpaths.push(Subpath { points: move cur_pts, closed: false })
+    }
+    subpaths
+}
+
+/// Compute tight axis-aligned bounding box of the flattened path.
+pub fn VectorPath.bounds(p: VectorPath) -> Rect {
+    let subs = p.flatten(0.25)
+    let found = false
+    let min_x = 0.0
+    let min_y = 0.0
+    let max_x = 0.0
+    let max_y = 0.0
+    let i: u64 = 0
+    while i < subs.len() {
+        let j: u64 = 0
+        while j < subs[i].points.len() {
+            let pt = subs[i].points[j]
+            if !found {
+                min_x = pt.x
+                max_x = pt.x
+                min_y = pt.y
+                max_y = pt.y
+                found = true
+            } else {
+                if pt.x < min_x { min_x = pt.x }
+                if pt.x > max_x { max_x = pt.x }
+                if pt.y < min_y { min_y = pt.y }
+                if pt.y > max_y { max_y = pt.y }
+            }
+            j += 1
+        }
+        i += 1
+    }
+    if !found {
+        return Rect.empty()
+    }
+    Rect.new(min_x, min_y, max_x - min_x, max_y - min_y)
+}
+
+// --- Primitive Path Constructors ---
+
+pub fn VectorPath.line(x1: f64, y1: f64, x2: f64, y2: f64) -> VectorPath {
+    let p = VectorPath.new()
+    p.move_to(x1, y1)
+    p.line_to(x2, y2)
+    p
+}
+
+pub fn VectorPath.rect(x: f64, y: f64, w: f64, h: f64) -> VectorPath {
+    let p = VectorPath.new()
+    p.move_to(x, y)
+    p.line_to(x + w, y)
+    p.line_to(x + w, y + h)
+    p.line_to(x, y + h)
+    p.close()
+    p
+}
+
+pub fn VectorPath.rounded_rect(x: f64, y: f64, w: f64, h: f64, radius: f64) -> VectorPath {
+    let max_r = if w < h { w * 0.5 } else { h * 0.5 }
+    let r = std.f64.clamp(radius, 0.0, max_r)
+    if r <= 1e-6 {
+        return VectorPath.rect(x, y, w, h)
+    }
+    let k = r * 0.5522847498307936
+    let x1 = x + w
+    let y1 = y + h
+    let p = VectorPath.new()
+    p.move_to(x + r, y)
+    p.line_to(x1 - r, y)
+    p.cubic_to(x1 - r + k, y, x1, y + r - k, x1, y + r)
+    p.line_to(x1, y1 - r)
+    p.cubic_to(x1, y1 - r + k, x1 - r + k, y1, x1 - r, y1)
+    p.line_to(x + r, y1)
+    p.cubic_to(x + r - k, y1, x, y1 - r + k, x, y1 - r)
+    p.line_to(x, y + r)
+    p.cubic_to(x, y + r - k, x + r - k, y, x + r, y)
+    p.close()
+    p
+}
+
+pub fn VectorPath.ellipse(cx: f64, cy: f64, rx: f64, ry: f64) -> VectorPath {
+    let kx = rx * 0.5522847498307936
+    let ky = ry * 0.5522847498307936
+    let p = VectorPath.new()
+    p.move_to(cx + rx, cy)
+    p.cubic_to(cx + rx, cy + ky, cx + kx, cy + ry, cx, cy + ry)
+    p.cubic_to(cx - kx, cy + ry, cx - rx, cy + ky, cx - rx, cy)
+    p.cubic_to(cx - rx, cy - ky, cx - kx, cy - ry, cx, cy - ry)
+    p.cubic_to(cx + kx, cy - ry, cx + rx, cy - ky, cx + rx, cy)
+    p.close()
+    p
+}
+
+pub fn VectorPath.circle(cx: f64, cy: f64, r: f64) -> VectorPath {
+    VectorPath.ellipse(cx, cy, r, r)
+}
+
+pub fn VectorPath.polygon(cx: f64, cy: f64, radius: f64, sides: u32, start_angle_deg: f64) -> VectorPath {
+    let n = if sides < 3 { 3 } else { sides }
+    let p = VectorPath.new()
+    let base = start_angle_deg * 3.141592653589793 / 180.0
+    let step = 2.0 * 3.141592653589793 / n.to_f64()
+    let i: u32 = 0
+    while i < n {
+        let ang = base + step * i.to_f64()
+        let x = cx + radius * std.f64.cos(ang)
+        let y = cy + radius * std.f64.sin(ang)
+        if i == 0 {
+            p.move_to(x, y)
+        } else {
+            p.line_to(x, y)
+        }
+        i += 1
+    }
+    p.close()
+    p
+}
+
+pub fn VectorPath.star(
+    cx: f64,
+    cy: f64,
+    outer_r: f64,
+    inner_r: f64,
+    points: u32,
+    start_angle_deg: f64,
+) -> VectorPath {
+    let n = if points < 3 { 3 } else { points }
+    let total = n * 2
+    let p = VectorPath.new()
+    let base = start_angle_deg * 3.141592653589793 / 180.0
+    let step = 3.141592653589793 / n.to_f64()
+    let i: u32 = 0
+    while i < total {
+        let r = if (i % 2) == 0 { outer_r } else { inner_r }
+        let ang = base + step * i.to_f64()
+        let x = cx + r * std.f64.cos(ang)
+        let y = cy + r * std.f64.sin(ang)
+        if i == 0 {
+            p.move_to(x, y)
+        } else {
+            p.line_to(x, y)
+        }
+        i += 1
+    }
+    p.close()
+    p
+}
+
+// --- Clean Float Formatting & SVG `d` Parser / Serializer ---
+
+/// Format an `f64` with up to 3 decimal places and no scientific notation.
+pub fn fmt_f64(v: f64) -> str {
+    let scaled = std.f64.round(v * 1000.0).to_i64()
+    if scaled == 0 {
+        return "0"
+    }
+    let neg = scaled < 0
+    let abs_v: u64 = if neg { (-scaled).to_u64() } else { scaled.to_u64() }
+    let whole = abs_v / 1000
+    let frac = abs_v % 1000
+    let prefix = if neg { "-" } else { "" }
+    if frac == 0 {
+        return "${prefix}${whole}"
+    }
+    let d1 = frac / 100
+    let d2 = (frac / 10) % 10
+    let d3 = frac % 10
+    if d3 != 0 {
+        "${prefix}${whole}.${d1}${d2}${d3}"
+    } else if d2 != 0 {
+        "${prefix}${whole}.${d1}${d2}"
+    } else {
+        "${prefix}${whole}.${d1}"
+    }
+}
+
+pub fn VectorPath.to_svg_d(p: VectorPath) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < p.commands.len() {
+        if i > 0 {
+            out.push(" ")
+        }
+        match p.commands[i] {
+            .MoveTo(pt) => {
+                out.push("M${fmt_f64(pt.x)} ${fmt_f64(pt.y)}")
+            },
+            .LineTo(pt) => {
+                out.push("L${fmt_f64(pt.x)} ${fmt_f64(pt.y)}")
+            },
+            .QuadTo(c, pt) => {
+                out.push("Q${fmt_f64(c.x)} ${fmt_f64(c.y)} ${fmt_f64(pt.x)} ${fmt_f64(pt.y)}")
+            },
+            .CubicTo(c1, c2, pt) => {
+                out.push("C${fmt_f64(c1.x)} ${fmt_f64(c1.y)} ${fmt_f64(c2.x)} ${fmt_f64(c2.y)} ${fmt_f64(pt.x)} ${fmt_f64(pt.y)}")
+            },
+            .Close => {
+                out.push("Z")
+            },
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn is_sep(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13 || b == 44
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn is_cmd_letter(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn skip_seps(s: str, pos: u64) -> u64 {
+    let i = pos
+    while i < s.len() && is_sep(s.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn read_svg_number(s: str, pos: u64) -> Option<(f64, u64)> {
+    let i = skip_seps(s, pos)
+    if i >= s.len() {
+        return .None
+    }
+    let start = i
+    if s.byte(i) == 43 || s.byte(i) == 45 {
+        i += 1
+    }
+    let has_digits = false
+    while i < s.len() && is_digit(s.byte(i)) {
+        has_digits = true
+        i += 1
+    }
+    if i < s.len() && s.byte(i) == 46 {
+        i += 1
+        while i < s.len() && is_digit(s.byte(i)) {
+            has_digits = true
+            i += 1
+        }
+    }
+    if !has_digits {
+        return .None
+    }
+    if i < s.len() && (s.byte(i) == 101 || s.byte(i) == 69) {
+        let exp_i = i + 1
+        if exp_i < s.len() && (s.byte(exp_i) == 43 || s.byte(exp_i) == 45) {
+            exp_i += 1
+        }
+        let has_exp = false
+        while exp_i < s.len() && is_digit(s.byte(exp_i)) {
+            has_exp = true
+            exp_i += 1
+        }
+        if has_exp {
+            i = exp_i
+        }
+    }
+    let tok = s[start..i]
+    let val = std.num.parse_f64(tok) catch {
+        std.Malformed { .. } => { return .None },
+    }
+    .Some((val, i))
+}
+
+/// Parse an SVG `d` path string (supports M/m, L/l, H/h, V/v, Q/q, C/c, Z/z).
+pub fn parse_svg_path_d(d: str) -> VectorPath {
+    let path = VectorPath.new()
+    let i: u64 = 0
+    let cur_cmd: u8 = 0
+    let cur = Point.zero()
+    let start = Point.zero()
+
+    while i < d.len() {
+        i = skip_seps(d, i)
+        if i >= d.len() {
+            break
+        }
+        let b = d.byte(i)
+        if is_cmd_letter(b) {
+            cur_cmd = b
+            i += 1
+            if cur_cmd == 90 || cur_cmd == 122 {
+                path.close()
+                cur = start
+                continue
+            }
+        }
+        if cur_cmd == 0 {
+            i += 1
+            continue
+        }
+        if cur_cmd == 77 || cur_cmd == 109 {
+            // M / m
+            let (x, n1) = read_svg_number(d, i) ?? { break }
+            let (y, n2) = read_svg_number(d, n1) ?? { break }
+            i = n2
+            let pt = if cur_cmd == 109 { Point.new(cur.x + x, cur.y + y) } else { Point.new(x, y) }
+            path.move_to(pt.x, pt.y)
+            cur = pt
+            start = pt
+            // Subsequent coordinate pairs after M/m are implicit L/l
+            cur_cmd = if cur_cmd == 109 { 108 } else { 76 }
+        } else if cur_cmd == 76 || cur_cmd == 108 {
+            // L / l
+            let (x, n1) = read_svg_number(d, i) ?? { break }
+            let (y, n2) = read_svg_number(d, n1) ?? { break }
+            i = n2
+            let pt = if cur_cmd == 108 { Point.new(cur.x + x, cur.y + y) } else { Point.new(x, y) }
+            path.line_to(pt.x, pt.y)
+            cur = pt
+        } else if cur_cmd == 72 || cur_cmd == 104 {
+            // H / h
+            let (x, n1) = read_svg_number(d, i) ?? { break }
+            i = n1
+            let nx = if cur_cmd == 104 { cur.x + x } else { x }
+            path.line_to(nx, cur.y)
+            cur = Point.new(nx, cur.y)
+        } else if cur_cmd == 86 || cur_cmd == 118 {
+            // V / v
+            let (y, n1) = read_svg_number(d, i) ?? { break }
+            i = n1
+            let ny = if cur_cmd == 118 { cur.y + y } else { y }
+            path.line_to(cur.x, ny)
+            cur = Point.new(cur.x, ny)
+        } else if cur_cmd == 81 || cur_cmd == 113 {
+            // Q / q
+            let (cx, n1) = read_svg_number(d, i) ?? { break }
+            let (cy, n2) = read_svg_number(d, n1) ?? { break }
+            let (x, n3) = read_svg_number(d, n2) ?? { break }
+            let (y, n4) = read_svg_number(d, n3) ?? { break }
+            i = n4
+            let rel = cur_cmd == 113
+            let cp = if rel { Point.new(cur.x + cx, cur.y + cy) } else { Point.new(cx, cy) }
+            let ep = if rel { Point.new(cur.x + x, cur.y + y) } else { Point.new(x, y) }
+            path.quad_to(cp.x, cp.y, ep.x, ep.y)
+            cur = ep
+        } else if cur_cmd == 67 || cur_cmd == 99 {
+            // C / c
+            let (c1x, n1) = read_svg_number(d, i) ?? { break }
+            let (c1y, n2) = read_svg_number(d, n1) ?? { break }
+            let (c2x, n3) = read_svg_number(d, n2) ?? { break }
+            let (c2y, n4) = read_svg_number(d, n3) ?? { break }
+            let (x, n5) = read_svg_number(d, n4) ?? { break }
+            let (y, n6) = read_svg_number(d, n5) ?? { break }
+            i = n6
+            let rel = cur_cmd == 99
+            let p1 = if rel { Point.new(cur.x + c1x, cur.y + c1y) } else { Point.new(c1x, c1y) }
+            let p2 = if rel { Point.new(cur.x + c2x, cur.y + c2y) } else { Point.new(c2x, c2y) }
+            let ep = if rel { Point.new(cur.x + x, cur.y + y) } else { Point.new(x, y) }
+            path.cubic_to(p1.x, p1.y, p2.x, p2.y, ep.x, ep.y)
+            cur = ep
+        } else {
+            // Unknown command; skip next number if present
+            let (_, n1) = read_svg_number(d, i) ?? {
+                i += 1
+                continue
+            }
+            i = n1
+        }
+    }
+    path
+}

@@ -1,0 +1,521 @@
+namespace vectorcraft_blood
+
+/// Cloud AI provider supported by VectorCraft (OpenPaths / ManifoldGen / Netwrck).
+@derive(Copy, std.Eq, std.Json)
+pub enum ProviderKind {
+    OpenPaths,
+    ManifoldGen,
+    Netwrck,
+}
+
+pub fn ProviderKind.id(p: ProviderKind) -> str {
+    match p {
+        .OpenPaths => "openpaths",
+        .ManifoldGen => "manifoldgen",
+        .Netwrck => "netwrck",
+    }
+}
+
+pub fn ProviderKind.default_endpoint(p: ProviderKind) -> str {
+    match p {
+        .OpenPaths => "https://openpaths.io",
+        .ManifoldGen => "https://manifoldgen.com",
+        .Netwrck => "https://netwrck.com",
+    }
+}
+
+/// Vector-centric AI actions exposed in VectorCraft.
+@derive(Copy, std.Eq, std.Json)
+pub enum AiAction {
+    VectorizeImage,
+    GenerateVectorArt,
+}
+
+pub fn AiAction.as_str(a: AiAction) -> str {
+    match a {
+        .VectorizeImage => "image.vectorize",
+        .GenerateVectorArt => "image.generate",
+    }
+}
+
+@derive(Copy, std.Eq, std.Json)
+pub enum AiErrorKind {
+    ConsentRequired,
+    Unauthorized,
+    PaymentRequired,
+    RateLimited,
+    UnsupportedAction,
+    ProviderFailure,
+}
+
+@derive(std.Eq, std.Json)
+pub struct AiError {
+    pub kind: AiErrorKind,
+    pub message: str,
+}
+
+@derive(std.Eq, std.Json)
+pub struct AiConnection {
+    pub id: str,
+    pub label: str,
+    pub provider: ProviderKind,
+    pub endpoint: str,
+    pub key_header: str,
+    pub enabled: bool,
+}
+
+pub fn AiConnection.openpaths(id: str) -> AiConnection {
+    AiConnection {
+        id: id.clone(),
+        label: "OpenPaths",
+        provider: .OpenPaths,
+        endpoint: "https://openpaths.io",
+        key_header: "Authorization",
+        enabled: true,
+    }
+}
+
+pub fn AiConnection.manifoldgen(id: str) -> AiConnection {
+    AiConnection {
+        id: id.clone(),
+        label: "ManifoldGen",
+        provider: .ManifoldGen,
+        endpoint: "https://manifoldgen.com",
+        key_header: "Authorization",
+        enabled: true,
+    }
+}
+
+pub fn AiConnection.netwrck(id: str) -> AiConnection {
+    AiConnection {
+        id: id.clone(),
+        label: "Netwrck",
+        provider: .Netwrck,
+        endpoint: "https://netwrck.com",
+        key_header: "Authorization",
+        enabled: true,
+    }
+}
+
+@derive(std.Eq, std.Json)
+pub struct HttpResponse {
+    pub status: u16,
+    pub body: str,
+}
+
+/// Zero-ambient-network HTTP abstraction. Host apps wire Blood's `http` package;
+/// headless/tests inject a deterministic mock handler.
+pub service AiHttp {
+    fn post_json(url: str, auth_header: str, auth_value: str, body: str) -> HttpResponse fails { AiError }
+}
+
+/// Explicit per-connection consent ledger gating all cloud AI requests before any bytes leave.
+pub struct ConsentLedger {
+    priv approved_connections: Vec<str>,
+}
+
+pub fn ConsentLedger.new() -> ConsentLedger {
+    ConsentLedger { approved_connections: Vec.new<str>() }
+}
+
+pub fn ConsentLedger.approve(mut l: ConsentLedger, connection_id: str) {
+    if !l.is_approved(connection_id) {
+        l.approved_connections.push(connection_id.clone())
+    }
+}
+
+pub fn ConsentLedger.revoke(mut l: ConsentLedger, connection_id: str) {
+    let next = Vec.new<str>()
+    let i: u64 = 0
+    while i < l.approved_connections.len() {
+        if l.approved_connections[i] != connection_id {
+            next.push(l.approved_connections[i].clone())
+        }
+        i += 1
+    }
+    l.approved_connections = move next
+}
+
+pub fn ConsentLedger.is_approved(l: ConsentLedger, connection_id: str) -> bool {
+    let i: u64 = 0
+    while i < l.approved_connections.len() {
+        if l.approved_connections[i] == connection_id {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn ConsentLedger.approved_count(l: ConsentLedger) -> u64 {
+    l.approved_connections.len()
+}
+
+@derive(std.Eq, std.Json)
+pub struct AiJobRequest {
+    pub action: AiAction,
+    pub prompt: str,
+    pub width: u32,
+    pub height: u32,
+    pub source_image_ref: Option<str>,
+}
+
+@derive(std.Eq, std.Json)
+pub struct AiJobResult {
+    pub job_id: str,
+    pub provider: ProviderKind,
+    pub action: AiAction,
+    pub endpoint_used: str,
+    pub output_url: str,
+    pub svg_payload: Option<str>,
+}
+
+@derive(std.Eq, std.Json)
+priv struct OpenPathsRequest {
+    model: str,
+    action: str,
+    prompt: str,
+    size: str,
+    source_image_ref: Option<str>,
+}
+
+@derive(std.Eq, std.Json)
+priv struct ManifoldGenRequest {
+    service: str,
+    prompt: str,
+    width: u32,
+    height: u32,
+    source_image_ref: Option<str>,
+}
+
+@derive(std.Eq, std.Json)
+priv struct NetwrckRequest {
+    mode: str,
+    prompt: str,
+    width: u32,
+    height: u32,
+    source_image_ref: Option<str>,
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == 47 {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+priv fn is_json_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+priv fn skip_json_ws(body: str, pos: u64) -> u64 {
+    let i = pos
+    while i < body.len() && is_json_ws(body.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn hex_digit_u32(b: u8) -> Option<u32> {
+    if b >= 48 && b <= 57 {
+        return .Some((b - 48).to_u32())
+    }
+    if b >= 65 && b <= 70 {
+        return .Some((b - 55).to_u32())
+    }
+    if b >= 97 && b <= 102 {
+        return .Some((b - 87).to_u32())
+    }
+    .None
+}
+
+priv fn parse_hex4(body: str, pos: u64) -> Option<u32> {
+    if pos + 4 > body.len() {
+        return .None
+    }
+    let d0 = hex_digit_u32(body.byte(pos)) ?? { return .None }
+    let d1 = hex_digit_u32(body.byte(pos + 1)) ?? { return .None }
+    let d2 = hex_digit_u32(body.byte(pos + 2)) ?? { return .None }
+    let d3 = hex_digit_u32(body.byte(pos + 3)) ?? { return .None }
+    .Some((d0 << 12) | (d1 << 8) | (d2 << 4) | d3)
+}
+
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) -> bool {
+    if cp <= 0x7f {
+        out.push_byte(cp.to_u8())
+        true
+    } else if cp <= 0x7ff {
+        out.push_byte((0xc0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3f)).to_u8())
+        true
+    } else if cp <= 0xffff {
+        if cp >= 0xd800 && cp <= 0xdfff {
+            return false
+        }
+        out.push_byte((0xe0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3f)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3f)).to_u8())
+        true
+    } else if cp <= 0x10ffff {
+        out.push_byte((0xf0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3f)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3f)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3f)).to_u8())
+        true
+    } else {
+        false
+    }
+}
+
+priv fn read_json_string(body: str, pos: u64) -> Option<(str, u64)> {
+    if pos >= body.len() || body.byte(pos) != 34 {
+        return .None
+    }
+    let i = pos + 1
+    let run_start = i
+    let out = std.bytes.Bytes.new()
+    while i < body.len() {
+        let b = body.byte(i)
+        if b == 34 {
+            if i > run_start {
+                out.push_str(body[run_start..i])
+            }
+            let s = out.to_str() catch { std.Malformed { .. } => { return .None } }
+            return .Some((move s, i + 1))
+        }
+        if b == 92 {
+            if i > run_start {
+                out.push_str(body[run_start..i])
+            }
+            i += 1
+            if i >= body.len() {
+                return .None
+            }
+            let esc = body.byte(i)
+            if esc == 34 {
+                out.push_byte(34)
+            } else if esc == 92 {
+                out.push_byte(92)
+            } else if esc == 47 {
+                out.push_byte(47)
+            } else if esc == 98 {
+                out.push_byte(8)
+            } else if esc == 102 {
+                out.push_byte(12)
+            } else if esc == 110 {
+                out.push_byte(10)
+            } else if esc == 114 {
+                out.push_byte(13)
+            } else if esc == 116 {
+                out.push_byte(9)
+            } else if esc == 117 {
+                let cp = parse_hex4(body, i + 1) ?? { return .None }
+                i += 4
+                if cp >= 0xd800 && cp <= 0xdbff {
+                    if i + 6 >= body.len() || body.byte(i + 1) != 92 || body.byte(i + 2) != 117 {
+                        return .None
+                    }
+                    let lo = parse_hex4(body, i + 3) ?? { return .None }
+                    if lo < 0xdc00 || lo > 0xdfff {
+                        return .None
+                    }
+                    let combined = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00)
+                    if !push_utf8_scalar(mut out, combined) {
+                        return .None
+                    }
+                    i += 6
+                } else if !push_utf8_scalar(mut out, cp) {
+                    return .None
+                }
+            } else {
+                return .None
+            }
+            i += 1
+            run_start = i
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+priv fn skip_json_value(body: str, pos: u64) -> u64 {
+    let i = skip_json_ws(body, pos)
+    if i >= body.len() {
+        return i
+    }
+    let b = body.byte(i)
+    if b == 34 {
+        let (_, next) = read_json_string(body, i) ?? ("", body.len())
+        return next
+    }
+    if b == 123 || b == 91 {
+        let depth: u64 = 1
+        i += 1
+        while i < body.len() && depth > 0 {
+            let c = body.byte(i)
+            if c == 34 {
+                let (_, next) = read_json_string(body, i) ?? ("", body.len())
+                i = next
+                continue
+            }
+            if c == 123 || c == 91 {
+                depth += 1
+            } else if c == 125 || c == 93 {
+                depth -= 1
+            }
+            i += 1
+        }
+        return i
+    }
+    while i < body.len() {
+        let c = body.byte(i)
+        if c == 44 || c == 125 || c == 93 || is_json_ws(c) {
+            break
+        }
+        i += 1
+    }
+    i
+}
+
+priv fn extract_json_field(body: str, key: str) -> Option<str> {
+    let i = skip_json_ws(body, 0)
+    if i >= body.len() || body.byte(i) != 123 {
+        return .None
+    }
+    i += 1
+    while i < body.len() {
+        i = skip_json_ws(body, i)
+        if i >= body.len() || body.byte(i) == 125 {
+            return .None
+        }
+        let (field_key, after_key) = read_json_string(body, i) ?? { return .None }
+        i = skip_json_ws(body, after_key)
+        if i >= body.len() || body.byte(i) != 58 {
+            return .None
+        }
+        i = skip_json_ws(body, i + 1)
+        if field_key == key {
+            let (val, _) = read_json_string(body, i) ?? { return .None }
+            return .Some(move val)
+        }
+        i = skip_json_value(body, i)
+        i = skip_json_ws(body, i)
+        if i < body.len() && body.byte(i) == 44 {
+            i += 1
+        }
+    }
+    .None
+}
+
+priv fn check_status(resp: HttpResponse) fails { AiError } {
+    if resp.status == 401 || resp.status == 403 {
+        fail AiError { kind: .Unauthorized, message: "provider rejected credentials (${resp.status})" }
+    }
+    if resp.status == 402 {
+        fail AiError { kind: .PaymentRequired, message: "insufficient provider credits (402)" }
+    }
+    if resp.status == 429 {
+        fail AiError { kind: .RateLimited, message: "provider rate limit exceeded (429)" }
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        fail AiError { kind: .ProviderFailure, message: "provider returned HTTP ${resp.status}" }
+    }
+}
+
+priv fn clone_opt_str(v: Option<str>) -> Option<str> {
+    match v {
+        .None => .None,
+        .Some(s) => .Some(s.clone()),
+    }
+}
+
+/// Submit a vector AI job (`image.vectorize` or `image.generate`) to the configured provider.
+/// Enforces explicit consent before any HTTP call is made.
+pub fn submit_ai_job(
+    conn: AiConnection,
+    ledger: ConsentLedger,
+    api_key: str,
+    req: AiJobRequest,
+) -> AiJobResult needs { AiHttp } fails { AiError } {
+    if !conn.enabled {
+        fail AiError { kind: .ConsentRequired, message: "connection '${conn.id}' is disabled" }
+    }
+    if !ledger.is_approved(conn.id) {
+        fail AiError { kind: .ConsentRequired, message: "explicit consent required for '${conn.id}'" }
+    }
+    if api_key.is_empty() {
+        fail AiError { kind: .Unauthorized, message: "missing API key for '${conn.id}'" }
+    }
+
+    let base = trim_trailing_slashes(conn.endpoint)
+    if base.is_empty() {
+        fail AiError { kind: .ProviderFailure, message: "endpoint is empty for '${conn.id}'" }
+    }
+    let (url, body) = match conn.provider {
+        .OpenPaths => {
+            let route = match req.action {
+                .VectorizeImage => "/v1/vectorize",
+                .GenerateVectorArt => "/v1/images/generations",
+            }
+            let payload = OpenPathsRequest {
+                model: "openpaths-vector-v1",
+                action: req.action.as_str(),
+                prompt: req.prompt.clone(),
+                size: "${req.width}x${req.height}",
+                source_image_ref: clone_opt_str(req.source_image_ref),
+            }
+            ("${base}${route}", std.json.encode(payload))
+        },
+        .ManifoldGen => {
+            let route = match req.action {
+                .VectorizeImage => "/api/v1/vectorize",
+                .GenerateVectorArt => "/api/v1/generate",
+            }
+            let payload = ManifoldGenRequest {
+                service: req.action.as_str(),
+                prompt: req.prompt.clone(),
+                width: req.width,
+                height: req.height,
+                source_image_ref: clone_opt_str(req.source_image_ref),
+            }
+            ("${base}${route}", std.json.encode(payload))
+        },
+        .Netwrck => {
+            let route = match req.action {
+                .VectorizeImage => "/api/ai/vectorize",
+                .GenerateVectorArt => "/api/ai/generate",
+            }
+            let payload = NetwrckRequest {
+                mode: req.action.as_str(),
+                prompt: req.prompt.clone(),
+                width: req.width,
+                height: req.height,
+                source_image_ref: clone_opt_str(req.source_image_ref),
+            }
+            ("${base}${route}", std.json.encode(payload))
+        },
+    }
+
+    let auth_val = if conn.key_header == "Authorization" || conn.key_header == "authorization" {
+        "Bearer ${api_key}"
+    } else {
+        api_key.clone()
+    }
+    let resp = AiHttp.post_json(url, conn.key_header, auth_val, body)?
+    check_status(resp)?
+
+    let job_id = extract_json_field(resp.body, "id") ?? "job-unknown"
+    let output_url = extract_json_field(resp.body, "url") ?? ""
+    let svg_payload = extract_json_field(resp.body, "svg")
+
+    AiJobResult {
+        job_id: move job_id,
+        provider: conn.provider,
+        action: req.action,
+        endpoint_used: move url,
+        output_url: move output_url,
+        svg_payload: move svg_payload,
+    }
+}

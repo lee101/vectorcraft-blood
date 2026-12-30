@@ -1,0 +1,444 @@
+namespace vectorcraft_blood
+
+/// Deterministic showcase scene selector.
+@derive(Copy, std.Eq, std.Json)
+pub enum SceneKind {
+    GeometricBadge,
+    BezierRibbons,
+    WindingRules,
+    StrokeGallery,
+    RadialSolar,
+    SwissPoster,
+}
+
+pub fn SceneKind.name(s: SceneKind) -> str {
+    match s {
+        .GeometricBadge => "geometric-badge",
+        .BezierRibbons => "bezier-ribbons",
+        .WindingRules => "winding-rules",
+        .StrokeGallery => "stroke-gallery",
+        .RadialSolar => "radial-solar",
+        .SwissPoster => "swiss-poster",
+    }
+}
+
+pub fn SceneKind.parse(name: str) -> SceneKind {
+    if name == "bezier-ribbons" || name == "ribbons" { return .BezierRibbons }
+    if name == "winding-rules" || name == "winding" { return .WindingRules }
+    if name == "stroke-gallery" || name == "strokes" { return .StrokeGallery }
+    if name == "radial-solar" || name == "solar" { return .RadialSolar }
+    if name == "swiss-poster" || name == "swiss" { return .SwissPoster }
+    .GeometricBadge
+}
+
+priv fn make_linear_grad(x1: f64, y1: f64, x2: f64, y2: f64, c0: Rgba, c1: Rgba) -> Paint {
+    let stops = Vec.with_capacity<GradientStop>(2)
+    stops.push(GradientStop.new(0.0, c0))
+    stops.push(GradientStop.new(1.0, c1))
+    .LinearGradient(LinearGradient { x1, y1, x2, y2, stops: move stops })
+}
+
+priv fn make_radial_grad(cx: f64, cy: f64, r: f64, c0: Rgba, c1: Rgba, c2: Rgba) -> Paint {
+    let stops = Vec.with_capacity<GradientStop>(3)
+    stops.push(GradientStop.new(0.0, c0))
+    stops.push(GradientStop.new(0.55, c1))
+    stops.push(GradientStop.new(1.0, c2))
+    .RadialGradient(RadialGradient { cx, cy, r, stops: move stops })
+}
+
+/// 1. Geometric Badge — rounded card, linear gradient, polygon emblem, star, crisp strokes.
+pub fn scene_geometric_badge() -> VectorDoc {
+    let doc = VectorDoc.new("Geometric Badge", 320, 200, Rgba.rgb(18, 22, 32))
+
+    let card = ShapeNode.new(
+        "card",
+        "Card",
+        VectorPath.rounded_rect(24.0, 18.0, 272.0, 164.0, 18.0),
+        make_linear_grad(24.0, 18.0, 296.0, 182.0, Rgba.rgb(34, 48, 86), Rgba.rgb(74, 38, 96)),
+    )
+    card.layer = "Background"
+    card.stroke = .Some(StrokeStyle.solid(Rgba.rgb(125, 165, 240), 2.5))
+    doc.add_shape(move card)
+
+    let hex = ShapeNode.new(
+        "hex-emblem",
+        "Hex Emblem",
+        VectorPath.polygon(110.0, 100.0, 56.0, 6, -30.0),
+        make_linear_grad(54.0, 44.0, 166.0, 156.0, Rgba.rgb(255, 128, 72), Rgba.rgb(245, 68, 122)),
+    )
+    hex.layer = "Emblem"
+    hex.stroke = .Some(StrokeStyle.solid(Rgba.rgb(255, 232, 198), 3.0))
+    doc.add_shape(move hex)
+
+    let star = ShapeNode.new(
+        "center-star",
+        "Star",
+        VectorPath.star(110.0, 100.0, 30.0, 13.0, 5, -90.0),
+        .Solid(Rgba.rgb(255, 244, 214)),
+    )
+    star.layer = "Emblem"
+    doc.add_shape(move star)
+
+    // Right-hand accent bars
+    let bar1 = ShapeNode.new("bar-1", "Bar 1", VectorPath.rounded_rect(188.0, 58.0, 86.0, 16.0, 8.0), .Solid(Rgba.rgb(92, 224, 216)))
+    bar1.layer = "Accents"
+    doc.add_shape(move bar1)
+
+    let bar2 = ShapeNode.new("bar-2", "Bar 2", VectorPath.rounded_rect(188.0, 88.0, 68.0, 14.0, 7.0), .Solid(Rgba.rgb(154, 186, 255)))
+    bar2.layer = "Accents"
+    doc.add_shape(move bar2)
+
+    let bar3 = ShapeNode.new("bar-3", "Bar 3", VectorPath.rounded_rect(188.0, 114.0, 80.0, 14.0, 7.0), .Solid(Rgba.rgb(255, 196, 98)))
+    bar3.layer = "Accents"
+    doc.add_shape(move bar3)
+
+    let dot = ShapeNode.new("badge-dot", "Dot", VectorPath.circle(266.0, 148.0, 10.0), .Solid(Rgba.rgb(245, 92, 134)))
+    dot.layer = "Accents"
+    doc.add_shape(move dot)
+
+    doc
+}
+
+/// 2. Bezier Ribbons — flowing cubic & quadratic curves with overlapping alpha and gradients.
+pub fn scene_bezier_ribbons() -> VectorDoc {
+    let doc = VectorDoc.new("Bezier Ribbons", 320, 200, Rgba.rgb(246, 244, 238))
+
+    let r1 = VectorPath.new()
+    r1.move_to(0.0, 155.0)
+    r1.cubic_to(75.0, 45.0, 155.0, 190.0, 245.0, 75.0)
+    r1.cubic_to(278.0, 35.0, 302.0, 48.0, 320.0, 60.0)
+    r1.line_to(320.0, 128.0)
+    r1.cubic_to(280.0, 105.0, 250.0, 125.0, 215.0, 158.0)
+    r1.cubic_to(145.0, 210.0, 75.0, 105.0, 0.0, 190.0)
+    r1.close()
+    let s1 = ShapeNode.new(
+        "ribbon-back",
+        "Back Ribbon",
+        move r1,
+        make_linear_grad(0.0, 50.0, 320.0, 180.0, Rgba.rgb(36, 114, 216), Rgba.rgb(42, 198, 178)),
+    )
+    s1.layer = "Ribbons"
+    doc.add_shape(move s1)
+
+    let r2 = VectorPath.new()
+    r2.move_to(0.0, 70.0)
+    r2.quad_to(95.0, 165.0, 175.0, 92.0)
+    r2.quad_to(245.0, 30.0, 320.0, 115.0)
+    r2.line_to(320.0, 155.0)
+    r2.quad_to(242.0, 78.0, 172.0, 134.0)
+    r2.quad_to(90.0, 200.0, 0.0, 112.0)
+    r2.close()
+    let s2 = ShapeNode.new(
+        "ribbon-front",
+        "Front Ribbon",
+        move r2,
+        make_linear_grad(0.0, 60.0, 320.0, 160.0, Rgba.rgb(242, 86, 102), Rgba.rgb(252, 178, 66)),
+    )
+    s2.layer = "Ribbons"
+    s2.opacity = 0.85
+    doc.add_shape(move s2)
+
+    // Accent stroked cubic wave
+    let wave = VectorPath.new()
+    wave.move_to(16.0, 36.0)
+    wave.cubic_to(96.0, 8.0, 160.0, 88.0, 232.0, 34.0)
+    wave.quad_to(272.0, 6.0, 304.0, 38.0)
+    let sw = ShapeNode.new("wave-stroke", "Wave Stroke", move wave, .None)
+    sw.layer = "Overlay"
+    let st = StrokeStyle.solid(Rgba.rgb(28, 34, 52), 4.0)
+    st.cap = .Round
+    sw.stroke = .Some(move st)
+    doc.add_shape(move sw)
+
+    doc
+}
+
+/// 3. Winding Rules — side-by-side self-intersecting pentagrams & nested rings (`NonZero` vs `EvenOdd`).
+pub fn scene_winding_rules() -> VectorDoc {
+    let doc = VectorDoc.new("Winding Rules", 320, 200, Rgba.rgb(24, 26, 34))
+
+    // Helper: self-intersecting 5-point pentagram (connect every 2nd vertex)
+    let p_left = VectorPath.new()
+    let k: u32 = 0
+    while k < 5 {
+        let idx = (k * 2) % 5
+        let ang = -1.5707963267948966 + idx.to_f64() * 2.0 * 3.141592653589793 / 5.0
+        let x = 86.0 + 62.0 * std.f64.cos(ang)
+        let y = 104.0 + 62.0 * std.f64.sin(ang)
+        if k == 0 { p_left.move_to(x, y) } else { p_left.line_to(x, y) }
+        k += 1
+    }
+    p_left.close()
+
+    let s_nz = ShapeNode.new("pentagram-nonzero", "Pentagram NonZero", move p_left, .Solid(Rgba.rgb(74, 178, 255)))
+    s_nz.layer = "NonZero"
+    s_nz.fill_rule = .NonZero
+    s_nz.stroke = .Some(StrokeStyle.solid(Rgba.rgb(232, 242, 255), 2.5))
+    doc.add_shape(move s_nz)
+
+    // Right pentagram with EvenOdd rule (hollow center pentagon!)
+    let p_right = VectorPath.new()
+    let m: u32 = 0
+    while m < 5 {
+        let idx = (m * 2) % 5
+        let ang = -1.5707963267948966 + idx.to_f64() * 2.0 * 3.141592653589793 / 5.0
+        let x = 234.0 + 62.0 * std.f64.cos(ang)
+        let y = 104.0 + 62.0 * std.f64.sin(ang)
+        if m == 0 { p_right.move_to(x, y) } else { p_right.line_to(x, y) }
+        m += 1
+    }
+    p_right.close()
+
+    let s_eo = ShapeNode.new("pentagram-evenodd", "Pentagram EvenOdd", move p_right, .Solid(Rgba.rgb(255, 118, 86)))
+    s_eo.layer = "EvenOdd"
+    s_eo.fill_rule = .EvenOdd
+    s_eo.stroke = .Some(StrokeStyle.solid(Rgba.rgb(255, 236, 224), 2.5))
+    doc.add_shape(move s_eo)
+
+    // Divider line
+    let div = ShapeNode.new("divider", "Divider", VectorPath.line(160.0, 22.0, 160.0, 178.0), .None)
+    div.layer = "Guides"
+    let div_st = StrokeStyle.solid(Rgba.rgb(92, 98, 120), 2.0)
+    div_st.dash_array.push(6.0)
+    div_st.dash_array.push(6.0)
+    div.stroke = .Some(move div_st)
+    doc.add_shape(move div)
+
+    doc
+}
+
+/// 4. Stroke Gallery — Butt/Round/Square caps, Miter/Round/Bevel joins, and dashed strokes.
+pub fn scene_stroke_gallery() -> VectorDoc {
+    let doc = VectorDoc.new("Stroke Gallery", 320, 200, Rgba.rgb(248, 250, 252))
+
+    // Row 1-3: Cap comparison (Butt, Round, Square) on left half
+    let l1 = ShapeNode.new("cap-butt", "Cap Butt", VectorPath.line(28.0, 34.0, 134.0, 34.0), .None)
+    let st1 = StrokeStyle.solid(Rgba.rgb(36, 98, 214), 14.0)
+    st1.cap = .Butt
+    l1.stroke = .Some(move st1)
+    l1.layer = "Caps"
+    doc.add_shape(move l1)
+
+    let l2 = ShapeNode.new("cap-round", "Cap Round", VectorPath.line(28.0, 68.0, 134.0, 68.0), .None)
+    let st2 = StrokeStyle.solid(Rgba.rgb(22, 163, 122), 14.0)
+    st2.cap = .Round
+    l2.stroke = .Some(move st2)
+    l2.layer = "Caps"
+    doc.add_shape(move l2)
+
+    let l3 = ShapeNode.new("cap-square", "Cap Square", VectorPath.line(28.0, 102.0, 134.0, 102.0), .None)
+    let st3 = StrokeStyle.solid(Rgba.rgb(224, 92, 54), 14.0)
+    st3.cap = .Square
+    l3.stroke = .Some(move st3)
+    l3.layer = "Caps"
+    doc.add_shape(move l3)
+
+    // Dashed stroke below
+    let d_path = VectorPath.line(28.0, 146.0, 292.0, 146.0)
+    let d_node = ShapeNode.new("dash-line", "Dash Line", move d_path, .None)
+    let d_st = StrokeStyle.solid(Rgba.rgb(118, 62, 198), 8.0)
+    d_st.dash_array.push(18.0)
+    d_st.dash_array.push(10.0)
+    d_st.dash_array.push(6.0)
+    d_st.dash_array.push(10.0)
+    d_node.stroke = .Some(move d_st)
+    d_node.layer = "Dashes"
+    doc.add_shape(move d_node)
+
+    // Right half: Miter, Round, Bevel chevron joins
+    let j1_p = VectorPath.new()
+    j1_p.move_to(172.0, 50.0)
+    j1_p.line_to(196.0, 22.0)
+    j1_p.line_to(220.0, 50.0)
+    let j1 = ShapeNode.new("join-miter", "Join Miter", move j1_p, .None)
+    let j1_st = StrokeStyle.solid(Rgba.rgb(34, 42, 60), 10.0)
+    j1_st.join = .Miter
+    j1.stroke = .Some(move j1_st)
+    j1.layer = "Joins"
+    doc.add_shape(move j1)
+
+    let j2_p = VectorPath.new()
+    j2_p.move_to(242.0, 50.0)
+    j2_p.line_to(266.0, 22.0)
+    j2_p.line_to(290.0, 50.0)
+    let j2 = ShapeNode.new("join-round", "Join Round", move j2_p, .None)
+    let j2_st = StrokeStyle.solid(Rgba.rgb(214, 52, 118), 10.0)
+    j2_st.join = .Round
+    j2.stroke = .Some(move j2_st)
+    j2.layer = "Joins"
+    doc.add_shape(move j2)
+
+    let j3_p = VectorPath.new()
+    j3_p.move_to(206.0, 112.0)
+    j3_p.line_to(232.0, 78.0)
+    j3_p.line_to(258.0, 112.0)
+    let j3 = ShapeNode.new("join-bevel", "Join Bevel", move j3_p, .None)
+    let j3_st = StrokeStyle.solid(Rgba.rgb(232, 148, 22), 10.0)
+    j3_st.join = .Bevel
+    j3.stroke = .Some(move j3_st)
+    j3.layer = "Joins"
+    doc.add_shape(move j3)
+
+    doc
+}
+
+/// 5. Radial Solar — radial gradients, rotated elliptical orbits, planets & starfield.
+pub fn scene_radial_solar() -> VectorDoc {
+    let doc = VectorDoc.new("Radial Solar", 320, 200, Rgba.rgb(12, 14, 28))
+
+    // Ambient glow
+    let glow = ShapeNode.new(
+        "solar-glow",
+        "Solar Glow",
+        VectorPath.circle(160.0, 100.0, 88.0),
+        make_radial_grad(
+            160.0,
+            100.0,
+            88.0,
+            Rgba.new(255, 210, 80, 210),
+            Rgba.new(240, 102, 42, 95),
+            Rgba.new(12, 14, 28, 0),
+        ),
+    )
+    glow.layer = "Space"
+    doc.add_shape(move glow)
+
+    // Rotated elliptical orbits
+    let orb1 = ShapeNode.new("orbit-1", "Orbit 1", VectorPath.ellipse(160.0, 100.0, 122.0, 46.0), .None)
+    orb1.transform = Affine.rotate_around(-18.0, 160.0, 100.0)
+    let ost1 = StrokeStyle.solid(Rgba.rgb(112, 148, 220), 2.0)
+    ost1.dash_array.push(6.0)
+    ost1.dash_array.push(4.0)
+    orb1.stroke = .Some(move ost1)
+    orb1.layer = "Orbits"
+    doc.add_shape(move orb1)
+
+    let orb2 = ShapeNode.new("orbit-2", "Orbit 2", VectorPath.ellipse(160.0, 100.0, 92.0, 34.0), .None)
+    orb2.transform = Affine.rotate_around(24.0, 160.0, 100.0)
+    orb2.stroke = .Some(StrokeStyle.solid(Rgba.rgb(92, 198, 216), 2.0))
+    orb2.layer = "Orbits"
+    doc.add_shape(move orb2)
+
+    // Sun core
+    let sun = ShapeNode.new(
+        "sun-core",
+        "Sun Core",
+        VectorPath.circle(160.0, 100.0, 32.0),
+        make_radial_grad(
+            152.0,
+            92.0,
+            34.0,
+            Rgba.rgb(255, 252, 210),
+            Rgba.rgb(255, 184, 48),
+            Rgba.rgb(232, 88, 28),
+        ),
+    )
+    sun.layer = "Bodies"
+    doc.add_shape(move sun)
+
+    // Planets
+    let p1 = ShapeNode.new(
+        "planet-blue",
+        "Planet Blue",
+        VectorPath.circle(266.0, 68.0, 12.0),
+        make_radial_grad(262.0, 64.0, 14.0, Rgba.rgb(148, 228, 255), Rgba.rgb(44, 134, 228), Rgba.rgb(20, 56, 128)),
+    )
+    p1.layer = "Bodies"
+    doc.add_shape(move p1)
+
+    let p2 = ShapeNode.new(
+        "planet-coral",
+        "Planet Coral",
+        VectorPath.circle(68.0, 136.0, 10.0),
+        make_radial_grad(64.0, 132.0, 12.0, Rgba.rgb(255, 196, 152), Rgba.rgb(228, 92, 76), Rgba.rgb(122, 34, 46)),
+    )
+    p2.layer = "Bodies"
+    doc.add_shape(move p2)
+
+    // Crisp corner stars
+    let st1 = ShapeNode.new("star-1", "Star 1", VectorPath.star(40.0, 34.0, 7.0, 2.5, 4, 0.0), .Solid(Rgba.rgb(255, 250, 220)))
+    st1.layer = "Stars"
+    doc.add_shape(move st1)
+
+    let st2 = ShapeNode.new("star-2", "Star 2", VectorPath.star(286.0, 162.0, 8.0, 3.0, 4, 0.0), .Solid(Rgba.rgb(210, 232, 255)))
+    st2.layer = "Stars"
+    doc.add_shape(move st2)
+
+    doc
+}
+
+/// 6. Swiss Poster — modernist grid using alignment/distribution helpers, polygons, and bold color blocks.
+pub fn scene_swiss_poster() -> VectorDoc {
+    let doc = VectorDoc.new("Swiss Poster", 320, 200, Rgba.rgb(242, 239, 230))
+
+    // Left bold red structural block
+    let blk = ShapeNode.new("red-block", "Red Block", VectorPath.rect(20.0, 20.0, 96.0, 160.0), .Solid(Rgba.rgb(218, 48, 44)))
+    blk.layer = "Grid"
+    doc.add_shape(move blk)
+
+    // Overlapping dark circle
+    let circ = ShapeNode.new("ink-circle", "Ink Circle", VectorPath.circle(116.0, 100.0, 44.0), .Solid(Rgba.rgb(24, 26, 32)))
+    circ.layer = "Grid"
+    doc.add_shape(move circ)
+
+    // Rotated yellow diamond inside circle
+    let dia = ShapeNode.new("gold-diamond", "Gold Diamond", VectorPath.rect(98.0, 82.0, 36.0, 36.0), .Solid(Rgba.rgb(244, 196, 48)))
+    dia.transform = Affine.rotate_around(45.0, 116.0, 100.0)
+    dia.layer = "Grid"
+    doc.add_shape(move dia)
+
+    // 4 tiles on the right to be aligned & evenly distributed vertically
+    let t0 = ShapeNode.new("tile-0", "Tile 0", VectorPath.rect(192.0, 24.0, 96.0, 24.0), .Solid(Rgba.rgb(24, 26, 32)))
+    t0.layer = "Tiles"
+    doc.add_shape(move t0)
+
+    let t1 = ShapeNode.new("tile-1", "Tile 1", VectorPath.rect(210.0, 62.0, 80.0, 24.0), .Solid(Rgba.rgb(38, 102, 186)))
+    t1.layer = "Tiles"
+    doc.add_shape(move t1)
+
+    let t2 = ShapeNode.new("tile-2", "Tile 2", VectorPath.rect(182.0, 108.0, 90.0, 24.0), .Solid(Rgba.rgb(244, 196, 48)))
+    t2.layer = "Tiles"
+    doc.add_shape(move t2)
+
+    let t3 = ShapeNode.new("tile-3", "Tile 3", VectorPath.rect(200.0, 152.0, 96.0, 24.0), .Solid(Rgba.rgb(218, 48, 44)))
+    t3.layer = "Tiles"
+    doc.add_shape(move t3)
+
+    let tile_indices = Vec.with_capacity<u64>(4)
+    tile_indices.push(3)
+    tile_indices.push(4)
+    tile_indices.push(5)
+    tile_indices.push(6)
+    align_shapes(mut doc, tile_indices.view_of(), .Left)
+    distribute_shapes_y(mut doc, tile_indices.view_of())
+
+    // 3 footer accent dots distributed horizontally along bottom bar
+    let d0 = ShapeNode.new("dot-0", "Dot 0", VectorPath.circle(32.0, 188.0, 4.5), .Solid(Rgba.rgb(24, 26, 32)))
+    d0.layer = "Footer"
+    doc.add_shape(move d0)
+    let d1 = ShapeNode.new("dot-1", "Dot 1", VectorPath.circle(55.0, 188.0, 4.5), .Solid(Rgba.rgb(38, 102, 186)))
+    d1.layer = "Footer"
+    doc.add_shape(move d1)
+    let d2 = ShapeNode.new("dot-2", "Dot 2", VectorPath.circle(104.0, 188.0, 4.5), .Solid(Rgba.rgb(218, 48, 44)))
+    d2.layer = "Footer"
+    doc.add_shape(move d2)
+
+    let dot_indices = Vec.with_capacity<u64>(3)
+    dot_indices.push(7)
+    dot_indices.push(8)
+    dot_indices.push(9)
+    distribute_shapes_x(mut doc, dot_indices.view_of())
+
+    doc
+}
+
+pub fn build_scene(kind: SceneKind) -> VectorDoc {
+    match kind {
+        .GeometricBadge => scene_geometric_badge(),
+        .BezierRibbons => scene_bezier_ribbons(),
+        .WindingRules => scene_winding_rules(),
+        .StrokeGallery => scene_stroke_gallery(),
+        .RadialSolar => scene_radial_solar(),
+        .SwissPoster => scene_swiss_poster(),
+    }
+}
